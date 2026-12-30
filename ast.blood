@@ -1,0 +1,366 @@
+/// Typed flat-arena AST (`CompiledLogic`, `RuleNode`, `OpKind`, `PathSeg`) for JSONLogic rules.
+///
+/// Rules are compiled once into a contiguous `Vec<RuleNode>` plus flat child-index and
+/// pre-parsed path-segment pools so evaluation performs direct `OpKind` enum dispatch with
+/// zero per-eval JSON parsing, zero operator-name hashing, and zero dotted-path re-splitting.
+namespace json_logic
+
+/// All built-in JSONLogic and JSONLogic 2.0 (`datalogic-rs`) operators.
+@derive(Copy, Eq, Show)
+pub enum OpKind {
+    // Data access
+    Var,
+    Val,
+    Exists,
+    Missing,
+    MissingSome,
+    // Logic & control flow
+    If,
+    And,
+    Or,
+    Not,
+    BoolCast,
+    Coalesce,
+    // Comparison
+    Eq,
+    StrictEq,
+    Ne,
+    StrictNe,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+    // Arithmetic & extremum
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Min,
+    Max,
+    // Array & membership
+    Map,
+    Reduce,
+    Filter,
+    All,
+    None,
+    Some,
+    Merge,
+    In,
+    // String
+    Cat,
+    Substr,
+    // Misc
+    Log,
+    Type,
+}
+
+/// Returns the canonical JSONLogic wire name for an `OpKind`.
+pub fn OpKind.name(op: OpKind) -> str {
+    match op {
+        .Var => "var",
+        .Val => "val",
+        .Exists => "exists",
+        .Missing => "missing",
+        .MissingSome => "missing_some",
+        .If => "if",
+        .And => "and",
+        .Or => "or",
+        .Not => "!",
+        .BoolCast => "!!",
+        .Coalesce => "??",
+        .Eq => "==",
+        .StrictEq => "===",
+        .Ne => "!=",
+        .StrictNe => "!==",
+        .Gt => ">",
+        .Ge => ">=",
+        .Lt => "<",
+        .Le => "<=",
+        .Add => "+",
+        .Sub => "-",
+        .Mul => "*",
+        .Div => "/",
+        .Mod => "%",
+        .Min => "min",
+        .Max => "max",
+        .Map => "map",
+        .Reduce => "reduce",
+        .Filter => "filter",
+        .All => "all",
+        .None => "none",
+        .Some => "some",
+        .Merge => "merge",
+        .In => "in",
+        .Cat => "cat",
+        .Substr => "substr",
+        .Log => "log",
+        .Type => "type",
+    }
+}
+
+/// Resolves a JSONLogic operator string into a built-in `OpKind` (including `?:` -> `If`).
+pub fn op_from_name(name: str) -> Option<OpKind> {
+    if name == "var" { return .Some(.Var) }
+    if name == "val" { return .Some(.Val) }
+    if name == "exists" { return .Some(.Exists) }
+    if name == "missing" { return .Some(.Missing) }
+    if name == "missing_some" { return .Some(.MissingSome) }
+    if name == "if" || name == "?:" { return .Some(.If) }
+    if name == "and" { return .Some(.And) }
+    if name == "or" { return .Some(.Or) }
+    if name == "!" { return .Some(.Not) }
+    if name == "!!" { return .Some(.BoolCast) }
+    if name == "??" { return .Some(.Coalesce) }
+    if name == "==" { return .Some(.Eq) }
+    if name == "===" { return .Some(.StrictEq) }
+    if name == "!=" { return .Some(.Ne) }
+    if name == "!==" { return .Some(.StrictNe) }
+    if name == ">" { return .Some(.Gt) }
+    if name == ">=" { return .Some(.Ge) }
+    if name == "<" { return .Some(.Lt) }
+    if name == "<=" { return .Some(.Le) }
+    if name == "+" { return .Some(.Add) }
+    if name == "-" { return .Some(.Sub) }
+    if name == "*" { return .Some(.Mul) }
+    if name == "/" { return .Some(.Div) }
+    if name == "%" { return .Some(.Mod) }
+    if name == "min" { return .Some(.Min) }
+    if name == "max" { return .Some(.Max) }
+    if name == "map" { return .Some(.Map) }
+    if name == "reduce" { return .Some(.Reduce) }
+    if name == "filter" { return .Some(.Filter) }
+    if name == "all" { return .Some(.All) }
+    if name == "none" { return .Some(.None) }
+    if name == "some" { return .Some(.Some) }
+    if name == "merge" { return .Some(.Merge) }
+    if name == "in" { return .Some(.In) }
+    if name == "cat" { return .Some(.Cat) }
+    if name == "substr" { return .Some(.Substr) }
+    if name == "log" { return .Some(.Log) }
+    if name == "type" { return .Some(.Type) }
+    .None
+}
+
+/// Returns `true` when `op` always produces a JSON boolean (`true`/`false`) on success.
+pub fn OpKind.always_bool(op: OpKind) -> bool {
+    op is .Not | .BoolCast | .Eq | .StrictEq | .Ne | .StrictNe | .Gt | .Ge | .Lt | .Le | .All | .None | .Some | .In | .Exists
+}
+
+/// One pre-parsed segment of a static `var` / `val` / `exists` path.
+@derive(Eq, Show)
+pub enum PathSeg {
+    /// Object field key only (not a valid non-negative array index).
+    Field { pub key: str },
+    /// Both an object field key and a valid non-negative array index (`0`, `1`, ...).
+    FieldOrIndex { pub key: str, pub idx: u64 },
+}
+
+/// Compile-time metadata hint for `{"val": [[level], "index" | "key"]}`.
+@derive(Copy, Eq, Show)
+pub enum MetaHint {
+    None,
+    Index,
+    Key,
+}
+
+/// One node in the flat `CompiledLogic` arena.
+pub enum RuleNode {
+    /// Constant JSON value (null, bool, number, string, empty/constant object, or constant array).
+    Literal { pub value: std.json.Value },
+    /// Array expression whose elements are evaluated dynamically (`children[start..start+len]`).
+    ArrayExpr { pub start: u64, pub len: u64 },
+    /// Structured object template (`preserve_structure: true`): `obj_keys[start..start+len]`
+    /// paired with `children[child_start..child_start+len]`.
+    ObjectExpr { pub key_start: u64, pub child_start: u64, pub len: u64 },
+    /// Pre-compiled static `var` / `val` lookup with segments in `segments[seg_start..seg_start+seg_len]`.
+    VarLit {
+        pub seg_start: u64,
+        pub seg_len: u64,
+        pub raw_path: str,
+        pub default_node: Option<u64>,
+        pub is_val: bool,
+        pub scope_level: u64,
+        pub meta: MetaHint,
+    },
+    /// Built-in JSONLogic operator call with argument node IDs in `children[arg_start..arg_start+arg_len]`.
+    /// `single_literal_array` records whether a single argument was written directly as a literal JSON
+    /// array (distinguishing `{"+": [[1, 2]]}` from `{"+": {"merge": [[1], [2]]}}` across optimization).
+    Op {
+        pub op: OpKind,
+        pub arg_start: u64,
+        pub arg_len: u64,
+        pub single_literal_array: bool,
+    },
+    /// Registered custom operator call (`name` looked up in `Engine` or `CustomOps` at eval time).
+    Custom {
+        pub name: str,
+        pub arg_start: u64,
+        pub arg_len: u64,
+    },
+}
+
+/// Flat-arena pre-compiled JSONLogic expression tree.
+pub struct CompiledLogic {
+    pub nodes: Vec<RuleNode>,
+    pub children: Vec<u64>,
+    pub segments: Vec<PathSeg>,
+    pub obj_keys: Vec<str>,
+    pub root: u64,
+}
+
+/// Returns the number of AST nodes in the compiled arena.
+pub fn CompiledLogic.node_count(c: CompiledLogic) -> u64 {
+    c.nodes.len()
+}
+
+/// Computes the maximum AST depth of `c` starting from its root.
+pub fn CompiledLogic.depth(c: CompiledLogic) -> u64 {
+    if c.nodes.is_empty() {
+        return 0u64
+    }
+    ast_node_depth(c, c.root, 0u64)
+}
+
+priv fn ast_node_depth(c: CompiledLogic, id: u64, seen: u64) -> u64 {
+    if id >= c.nodes.len() || seen > 512u64 {
+        return 0u64
+    }
+    match c.nodes[id] {
+        .Literal { .. } => 1u64,
+        .VarLit { default_node, .. } => match default_node {
+            .Some(d) => 1u64 + ast_node_depth(c, d, seen + 1u64),
+            .None => 1u64,
+        },
+        .ArrayExpr { start, len } => {
+            let best: u64 = 0u64
+            for i in 0u64..len {
+                let d: u64 = ast_node_depth(c, c.children[start + i], seen + 1u64)
+                if d > best { best = d }
+            }
+            1u64 + best
+        },
+        .ObjectExpr { child_start, len, .. } => {
+            let best: u64 = 0u64
+            for i in 0u64..len {
+                let d: u64 = ast_node_depth(c, c.children[child_start + i], seen + 1u64)
+                if d > best { best = d }
+            }
+            1u64 + best
+        },
+        .Op { arg_start, arg_len, .. } => {
+            let best: u64 = 0u64
+            for i in 0u64..arg_len {
+                let d: u64 = ast_node_depth(c, c.children[arg_start + i], seen + 1u64)
+                if d > best { best = d }
+            }
+            1u64 + best
+        },
+        .Custom { arg_start, arg_len, .. } => {
+            let best: u64 = 0u64
+            for i in 0u64..arg_len {
+                let d: u64 = ast_node_depth(c, c.children[arg_start + i], seen + 1u64)
+                if d > best { best = d }
+            }
+            1u64 + best
+        },
+    }
+}
+
+/// Converts a compiled AST node back into a canonical `std.json.Value` representation.
+pub fn node_to_json_value(c: CompiledLogic, id: u64) -> std.json.Value {
+    node_to_json_value_depth(c, id, 0u64)
+}
+
+priv fn node_to_json_value_depth(c: CompiledLogic, id: u64, depth: u64) -> std.json.Value {
+    if id >= c.nodes.len() || depth > 256u64 {
+        return .Null
+    }
+    match c.nodes[id] {
+        .Literal { value } => value.clone(),
+        .ArrayExpr { start, len } => {
+            let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0u64..len {
+                items.push(node_to_json_value_depth(c, c.children[start + i], depth + 1u64))
+            }
+            .List { items }
+        },
+        .ObjectExpr { key_start, child_start, len } => {
+            let ob: std.json.ObjectBuilder = std.json.object()
+            for i in 0u64..len {
+                let k: str = c.obj_keys[key_start + i].clone()
+                let v: std.json.Value = node_to_json_value_depth(c, c.children[child_start + i], depth + 1u64)
+                ob.push(k, v)
+            }
+            ob.finish()
+        },
+        .VarLit { seg_start, seg_len, raw_path, default_node, is_val, scope_level, meta } => {
+            let ob: std.json.ObjectBuilder = std.json.object()
+            if is_val {
+                let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                if scope_level > 0u64 {
+                    let lv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                    lv.push(std.json.Value.from_u64(scope_level))
+                    items.push(.List { items: lv })
+                }
+                match meta {
+                    .Index => items.push(.Str { value: "index" }),
+                    .Key => items.push(.Str { value: "key" }),
+                    .None => {
+                        for i in 0u64..seg_len {
+                            match c.segments[seg_start + i] {
+                                .Field { key } => items.push(.Str { value: key.clone() }),
+                                .FieldOrIndex { key, .. } => items.push(.Str { value: key.clone() }),
+                            }
+                        }
+                    },
+                }
+                ob.push("val", .List { items })
+            } else {
+                match default_node {
+                    .Some(def_id) => {
+                        let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                        items.push(.Str { value: raw_path.clone() })
+                        items.push(node_to_json_value_depth(c, def_id, depth + 1u64))
+                        ob.push("var", .List { items })
+                    },
+                    .None => {
+                        ob.push("var", .Str { value: raw_path.clone() })
+                    },
+                }
+            }
+            ob.finish()
+        },
+        .Op { op, arg_start, arg_len, .. } => {
+            let ob: std.json.ObjectBuilder = std.json.object()
+            let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0u64..arg_len {
+                items.push(node_to_json_value_depth(c, c.children[arg_start + i], depth + 1u64))
+            }
+            ob.push(op.name(), .List { items })
+            ob.finish()
+        },
+        .Custom { name, arg_start, arg_len } => {
+            let ob: std.json.ObjectBuilder = std.json.object()
+            let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0u64..arg_len {
+                items.push(node_to_json_value_depth(c, c.children[arg_start + i], depth + 1u64))
+            }
+            ob.push(name, .List { items })
+            ob.finish()
+        },
+    }
+}
+
+/// Converts the entire compiled rule back to a `std.json.Value`.
+pub fn CompiledLogic.to_json_value(c: CompiledLogic) -> std.json.Value {
+    if c.nodes.is_empty() {
+        return .Null
+    }
+    node_to_json_value(c, c.root)
+}
+
+/// Serializes the compiled rule to compact RFC 8259 JSON text.
+pub fn CompiledLogic.to_json(c: CompiledLogic) -> str {
+    c.to_json_value().encode()
+}

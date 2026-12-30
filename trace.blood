@@ -1,0 +1,1174 @@
+/// Trace explainer for auditing JSONLogic evaluations (credit scoring, fraud rules, policy checks).
+///
+/// Produces a structured `TraceNode` tree recording every evaluated subexpression (operator,
+/// expression shape, active input context, produced result, optional error, iteration index,
+/// and child evaluations), and serializes directly to RFC 8259 JSON via `std.json.Writer`.
+namespace json_logic
+
+/// One evaluated node in an execution trace tree.
+pub struct TraceNode {
+    /// Compiled AST node ID inside `CompiledLogic.nodes`.
+    pub node_id: u64,
+    /// Operator name (`"+"`, `"if"`, `"var"`, `"literal"`, `"array"`, `"object"`, or custom op name).
+    pub op: str,
+    /// Canonical JSON representation of this subexpression.
+    pub expression: std.json.Value,
+    /// Active input/scope data visible when this subexpression ran.
+    pub input: std.json.Value,
+    /// Result value produced by this subexpression (`null` if `error` is `.Some`).
+    pub result: std.json.Value,
+    /// Diagnostic error string if this subexpression failed.
+    pub error: Option<str>,
+    /// Zero-based iteration index when evaluated inside `map`/`filter`/`reduce`/`all`/`some`/`none`.
+    pub iteration: Option<u64>,
+    /// Evaluated child subexpressions in exact execution order (untaken short-circuit branches omitted).
+    pub children: Vec<TraceNode>,
+}
+
+/// Evaluates `compiled` against `data` and returns `(result, trace)` under default config & limits.
+pub fn evaluate_with_trace(
+    compiled: CompiledLogic,
+    data: std.json.Value,
+) -> (std.json.Value, TraceNode) fails { LogicError } {
+    let engine: Engine = Engine.new()
+    engine.evaluate_with_trace(compiled, data)?
+}
+
+/// Evaluates `compiled` against `data` and returns `(result, trace)` under explicit config & limits.
+pub fn evaluate_with_trace_with_config(
+    compiled: CompiledLogic,
+    data: std.json.Value,
+    config: EvalConfig,
+    limits: EvalLimits,
+) -> (std.json.Value, TraceNode) fails { LogicError } {
+    let engine: Engine = Engine.with_config(config, limits)
+    engine.evaluate_with_trace(compiled, data)?
+}
+
+/// Evaluates `compiled` against `data`, returning both a `Result` and the `TraceNode`
+/// (capturing any failure inside `trace.error` for post-mortem auditing).
+pub fn evaluate_with_trace_result(
+    compiled: CompiledLogic,
+    data: std.json.Value,
+) -> (Result<std.json.Value, LogicError>, TraceNode) {
+    let engine: Engine = Engine.new()
+    engine.evaluate_with_trace_result(compiled, data)
+}
+
+/// Evaluates `compiled` against `data` on `e`, returning `(result, trace)`.
+pub fn Engine.evaluate_with_trace(
+    e: Engine,
+    compiled: CompiledLogic,
+    data: std.json.Value,
+) -> (std.json.Value, TraceNode) fails { LogicError } {
+    let ctx: EvalContext = EvalContext.with_config(e.config, e.limits)
+    e.evaluate_with_trace_context(compiled, data, mut ctx)?
+}
+
+/// Evaluates `compiled` against `data` on `e` with a caller-supplied `EvalContext`.
+pub fn Engine.evaluate_with_trace_context(
+    e: Engine,
+    compiled: CompiledLogic,
+    data: std.json.Value,
+    mut ctx: EvalContext,
+) -> (std.json.Value, TraceNode) fails { LogicError } {
+    provide { NoCustomOps } {
+        let frames: Vec<ScopeFrame> = Vec.new<ScopeFrame>()
+        let (res, tr): (Result<std.json.Value, LogicError>, TraceNode) =
+            trace_node(e, compiled, compiled.root, data, mut frames, mut ctx, 0u64, .None)
+        match res {
+            .Ok(v) => (v, tr),
+            .Err(err) => fail err,
+        }
+    }
+}
+
+/// Evaluates `compiled` against `data` on `e`, always returning the trace even on failure.
+pub fn Engine.evaluate_with_trace_result(
+    e: Engine,
+    compiled: CompiledLogic,
+    data: std.json.Value,
+) -> (Result<std.json.Value, LogicError>, TraceNode) {
+    let ctx: EvalContext = EvalContext.with_config(e.config, e.limits)
+    provide { NoCustomOps } {
+        let frames: Vec<ScopeFrame> = Vec.new<ScopeFrame>()
+        trace_node(e, compiled, compiled.root, data, mut frames, mut ctx, 0u64, .None)
+    }
+}
+
+/// Returns the trace operator label for AST node `id`.
+priv fn trace_op_label(c: CompiledLogic, id: u64) -> str {
+    if id >= c.nodes.len() {
+        return "null"
+    }
+    match c.nodes[id] {
+        .Literal { .. } => "literal",
+        .ArrayExpr { .. } => "array",
+        .ObjectExpr { .. } => "object",
+        .VarLit { is_val, .. } => if is_val { "val" } else { "var" },
+        .Op { op, .. } => op.name(),
+        .Custom { name, .. } => name.clone(),
+    }
+}
+
+/// Builds a `TraceNode` capturing an error result.
+priv fn make_err_trace(
+    c: CompiledLogic,
+    id: u64,
+    input: std.json.Value,
+    err: LogicError,
+    iteration: Option<u64>,
+    move children: Vec<TraceNode>,
+) -> (Result<std.json.Value, LogicError>, TraceNode) {
+    let msg: str = err.format()
+    let tr: TraceNode = TraceNode {
+        node_id: id,
+        op: trace_op_label(c, id),
+        expression: node_to_json_value(c, id),
+        input: input.clone(),
+        result: .Null,
+        error: .Some(msg),
+        iteration,
+        children,
+    }
+    (.Err(err.clone()), tr)
+}
+
+/// Builds a `TraceNode` capturing a successful value result.
+priv fn make_ok_trace(
+    c: CompiledLogic,
+    id: u64,
+    input: std.json.Value,
+    val: std.json.Value,
+    iteration: Option<u64>,
+    move children: Vec<TraceNode>,
+) -> (Result<std.json.Value, LogicError>, TraceNode) {
+    let tr: TraceNode = TraceNode {
+        node_id: id,
+        op: trace_op_label(c, id),
+        expression: node_to_json_value(c, id),
+        input: input.clone(),
+        result: val.clone(),
+        error: .None,
+        iteration,
+        children,
+    }
+    (.Ok(val.clone()), tr)
+}
+
+/// Recursive traced evaluator mirroring `eval_node` with exact short-circuiting and iteration tracing.
+priv fn trace_node(
+    e: Engine,
+    c: CompiledLogic,
+    id: u64,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+    iteration: Option<u64>,
+) -> (Result<std.json.Value, LogicError>, TraceNode) needs { CustomOps } {
+    let input_val: std.json.Value = current_scope_value(root, frames)
+    if depth > ctx.limits.max_depth {
+        return make_err_trace(c, id, input_val, .MaxDepthExceeded { limit: ctx.limits.max_depth }, iteration, Vec.new<TraceNode>())
+    }
+    let charge_res: Result<(), LogicError> = try ctx.charge(1u64)
+    match charge_res {
+        .Err(err) => return make_err_trace(c, id, input_val, err, iteration, Vec.new<TraceNode>()),
+        .Ok(_) => (),
+    }
+    if id >= c.nodes.len() {
+        return make_ok_trace(c, id, input_val, .Null, iteration, Vec.new<TraceNode>())
+    }
+
+    match c.nodes[id] {
+        .Literal { value } => make_ok_trace(c, id, input_val, value, iteration, Vec.new<TraceNode>()),
+        .ArrayExpr { start, len } => {
+            let chk: Result<(), LogicError> = try ctx.check_output(len)
+            match chk {
+                .Err(err) => return make_err_trace(c, id, input_val, err, iteration, Vec.new<TraceNode>()),
+                .Ok(_) => (),
+            }
+            let vals: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(len)
+            let kids: Vec<TraceNode> = Vec.with_capacity<TraceNode>(len)
+            for i in 0u64..len {
+                let (r, tr): (Result<std.json.Value, LogicError>, TraceNode) =
+                    trace_node(e, c, c.children[start + i], root, mut frames, mut ctx, depth + 1u64, .None)
+                kids.push(move tr)
+                match r {
+                    .Ok(v) => vals.push(move v),
+                    .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+                }
+            }
+            make_ok_trace(c, id, input_val, value_list_from_vec(move vals), iteration, move kids)
+        },
+        .ObjectExpr { key_start, child_start, len } => {
+            let chk: Result<(), LogicError> = try ctx.check_output(len)
+            match chk {
+                .Err(err) => return make_err_trace(c, id, input_val, err, iteration, Vec.new<TraceNode>()),
+                .Ok(_) => (),
+            }
+            let ob: std.json.ObjectBuilder = std.json.object()
+            let kids: Vec<TraceNode> = Vec.with_capacity<TraceNode>(len)
+            for i in 0u64..len {
+                let k: str = c.obj_keys[key_start + i].clone()
+                let (r, tr): (Result<std.json.Value, LogicError>, TraceNode) =
+                    trace_node(e, c, c.children[child_start + i], root, mut frames, mut ctx, depth + 1u64, .None)
+                kids.push(move tr)
+                match r {
+                    .Ok(v) => ob.push(k, v),
+                    .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+                }
+            }
+            make_ok_trace(c, id, input_val, ob.finish(), iteration, move kids)
+        },
+        .VarLit { seg_start, seg_len, raw_path, default_node, is_val, scope_level, meta } => {
+            let kids: Vec<TraceNode> = Vec.new<TraceNode>()
+            let found_opt: Option<std.json.Value> =
+                eval_var_lit_only(c, seg_start, seg_len, is_val, scope_level, meta, root, frames)
+            match found_opt {
+                .Some(v) => make_ok_trace(c, id, input_val, v, iteration, move kids),
+                .None => match default_node {
+                    .Some(def_id) => {
+                        let (r, tr): (Result<std.json.Value, LogicError>, TraceNode) =
+                            trace_node(e, c, def_id, root, mut frames, mut ctx, depth + 1u64, .None)
+                        kids.push(move tr)
+                        match r {
+                            .Ok(v) => make_ok_trace(c, id, input_val, v, iteration, move kids),
+                            .Err(err) => make_err_trace(c, id, input_val, err, iteration, move kids),
+                        }
+                    },
+                    .None => match ctx.config.missing_var {
+                        .ReturnNull => make_ok_trace(c, id, input_val, .Null, iteration, move kids),
+                        .Error => make_err_trace(c, id, input_val, .VariableNotFound { path: raw_path.clone() }, iteration, move kids),
+                    },
+                },
+            }
+        },
+        .Custom { name, arg_start, arg_len } => {
+            let vals: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(arg_len)
+            let kids: Vec<TraceNode> = Vec.with_capacity<TraceNode>(arg_len)
+            for i in 0u64..arg_len {
+                let (r, tr): (Result<std.json.Value, LogicError>, TraceNode) =
+                    trace_node(e, c, c.children[arg_start + i], root, mut frames, mut ctx, depth + 1u64, .None)
+                kids.push(move tr)
+                match r {
+                    .Ok(v) => vals.push(move v),
+                    .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+                }
+            }
+            let call_res: Result<std.json.Value, LogicError> = match e.lookup_op(name) {
+                .Some(handler) => {
+                    let hr: Result<std.json.Value, LogicError> = handler(vals, input_val)
+                    match hr {
+                        .Ok(v) => .Ok(v.clone()),
+                        .Err(err) => .Err(err.clone()),
+                    }
+                },
+                .None => try {
+                    match CustomOps.call_op(name, vals, input_val)? {
+                        .Some(v) => v,
+                        .None => fail LogicError.UnknownOperator { name: name.clone() },
+                    }
+                },
+            }
+            match call_res {
+                .Ok(v) => make_ok_trace(c, id, input_val, v, iteration, move kids),
+                .Err(err) => make_err_trace(c, id, input_val, err, iteration, move kids),
+            }
+        },
+        .Op { op, arg_start, arg_len, single_literal_array } => {
+            trace_builtin_op(e, c, id, op, arg_start, arg_len, single_literal_array, input_val, root, mut frames, mut ctx, depth, iteration)
+        },
+    }
+}
+
+/// Pure probe helper for traced `VarLit` lookup (returns `.Some(val)` on hit, `.None` on miss).
+priv fn eval_var_lit_only(
+    c: CompiledLogic,
+    seg_start: u64,
+    seg_len: u64,
+    _is_val: bool,
+    scope_level: u64,
+    meta: MetaHint,
+    root: std.json.Value,
+    frames: Vec<ScopeFrame>,
+) -> Option<std.json.Value> {
+    if !(meta is .None) {
+        return .Some(resolve_metadata_pub(frames, scope_level, meta))
+    }
+    let d: u64 = frames.len()
+    if scope_level == 0u64 && d > 0u64 && seg_len > 0u64 {
+        match frames[d - 1u64] {
+            .Reduce { current, accumulator } => {
+                let first_k: str = match c.segments[seg_start] {
+                    .Field { key } => key.clone(),
+                    .FieldOrIndex { key, .. } => key.clone(),
+                }
+                if first_k == "current" {
+                    return traverse_segs_pub(c, seg_start + 1u64, seg_len - 1u64, current)
+                }
+                if first_k == "accumulator" {
+                    return traverse_segs_pub(c, seg_start + 1u64, seg_len - 1u64, accumulator)
+                }
+            },
+            .Data { .. } => (),
+        }
+    }
+    let scope_val: std.json.Value = scope_at_level_pub(root, frames, scope_level)
+    if seg_len == 0u64 {
+        .Some(scope_val)
+    } else {
+        traverse_segs_pub(c, seg_start, seg_len, scope_val)
+    }
+}
+
+priv fn resolve_metadata_pub(frames: Vec<ScopeFrame>, level: u64, meta: MetaHint) -> std.json.Value {
+    if level == 0u64 || (level % 2u64) == 0u64 {
+        return .Null
+    }
+    let climb: u64 = (level - 1u64) / 2u64
+    let d: u64 = frames.len()
+    if climb >= d {
+        return .Null
+    }
+    match frames[d - 1u64 - climb] {
+        .Data { index, key, .. } => match meta {
+            .Index => match index {
+                .Some(idx) => std.json.Value.from_u64(idx),
+                .None => .Null,
+            },
+            .Key => match key {
+                .Some(k) => .Str { value: k.clone() },
+                .None => .Null,
+            },
+            .None => .Null,
+        },
+        .Reduce { .. } => .Null,
+    }
+}
+
+priv fn scope_at_level_pub(root: std.json.Value, frames: Vec<ScopeFrame>, level: u64) -> std.json.Value {
+    let d: u64 = frames.len()
+    if d == 0u64 {
+        return root.clone()
+    }
+    if level == 0u64 {
+        return scope_frame_as_value(frames[d - 1u64])
+    }
+    let climb: u64 = (level + 1u64) / 2u64
+    if climb >= d {
+        root.clone()
+    } else {
+        scope_frame_as_value(frames[d - 1u64 - climb])
+    }
+}
+
+priv fn traverse_segs_pub(
+    c: CompiledLogic,
+    seg_start: u64,
+    seg_len: u64,
+    start_val: std.json.Value,
+) -> Option<std.json.Value> {
+    if seg_len == 0u64 {
+        return .Some(start_val.clone())
+    }
+    let cur: std.json.Value = start_val.clone()
+    for i in 0u64..seg_len {
+        let next_opt: Option<std.json.Value> = match cur {
+            .Object { .. } => match c.segments[seg_start + i] {
+                .Field { key } => match cur.get_view(key) {
+                    .Some(v) => .Some(v.to_owned()),
+                    .None => .None,
+                },
+                .FieldOrIndex { key, .. } => match cur.get_view(key) {
+                    .Some(v) => .Some(v.to_owned()),
+                    .None => .None,
+                },
+            },
+            .List { .. } => match c.segments[seg_start + i] {
+                .FieldOrIndex { idx, .. } => match cur.at_view(idx) {
+                    .Some(v) => .Some(v.to_owned()),
+                    .None => .None,
+                },
+                .Field { .. } => .None,
+            },
+            _ => .None,
+        }
+        match next_opt {
+            .Some(next) => cur = move next,
+            .None => return .None,
+        }
+    }
+    .Some(cur)
+}
+
+priv fn trace_builtin_op(
+    e: Engine,
+    c: CompiledLogic,
+    id: u64,
+    op: OpKind,
+    arg_start: u64,
+    arg_len: u64,
+    single_literal_array: bool,
+    input_val: std.json.Value,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+    iteration: Option<u64>,
+) -> (Result<std.json.Value, LogicError>, TraceNode) needs { CustomOps } {
+    // Control-flow & short-circuit operators traced directly so untaken branches are omitted
+    match op {
+        .If => {
+            let kids: Vec<TraceNode> = Vec.new<TraceNode>()
+            if arg_len == 0u64 {
+                return make_ok_trace(c, id, input_val, .Null, iteration, move kids)
+            }
+            let i: u64 = 0u64
+            while i < arg_len {
+                if i + 1u64 == arg_len {
+                    let (r, tr): (Result<std.json.Value, LogicError>, TraceNode) =
+                        trace_node(e, c, c.children[arg_start + i], root, mut frames, mut ctx, depth + 1u64, .None)
+                    kids.push(move tr)
+                    return match r {
+                        .Ok(v) => make_ok_trace(c, id, input_val, v, iteration, move kids),
+                        .Err(err) => make_err_trace(c, id, input_val, err, iteration, move kids),
+                    }
+                }
+                let (cr, ctr): (Result<std.json.Value, LogicError>, TraceNode) =
+                    trace_node(e, c, c.children[arg_start + i], root, mut frames, mut ctx, depth + 1u64, .None)
+                kids.push(move ctr)
+                let cond_v: std.json.Value = match cr {
+                    .Ok(v) => v,
+                    .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+                }
+                if is_truthy_with(cond_v, ctx.config.truthiness) {
+                    let (tr_res, ttr): (Result<std.json.Value, LogicError>, TraceNode) =
+                        trace_node(e, c, c.children[arg_start + i + 1u64], root, mut frames, mut ctx, depth + 1u64, .None)
+                    kids.push(move ttr)
+                    return match tr_res {
+                        .Ok(v) => make_ok_trace(c, id, input_val, v, iteration, move kids),
+                        .Err(err) => make_err_trace(c, id, input_val, err, iteration, move kids),
+                    }
+                }
+                i += 2u64
+            }
+            return make_ok_trace(c, id, input_val, .Null, iteration, move kids)
+        },
+        .And | .Or => {
+            let stop_on: bool = op is .Or
+            let kids: Vec<TraceNode> = Vec.new<TraceNode>()
+            if arg_len == 0u64 {
+                return make_ok_trace(c, id, input_val, .Null, iteration, move kids)
+            }
+            let last: u64 = arg_len - 1u64
+            for i in 0u64..last {
+                let (r, tr): (Result<std.json.Value, LogicError>, TraceNode) =
+                    trace_node(e, c, c.children[arg_start + i], root, mut frames, mut ctx, depth + 1u64, .None)
+                kids.push(move tr)
+                let v: std.json.Value = match r {
+                    .Ok(val) => val,
+                    .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+                }
+                if is_truthy_with(v, ctx.config.truthiness) == stop_on {
+                    return make_ok_trace(c, id, input_val, v, iteration, move kids)
+                }
+            }
+            let (lr, ltr): (Result<std.json.Value, LogicError>, TraceNode) =
+                trace_node(e, c, c.children[arg_start + last], root, mut frames, mut ctx, depth + 1u64, .None)
+            kids.push(move ltr)
+            return match lr {
+                .Ok(v) => make_ok_trace(c, id, input_val, v, iteration, move kids),
+                .Err(err) => make_err_trace(c, id, input_val, err, iteration, move kids),
+            }
+        },
+        .Coalesce => {
+            let kids: Vec<TraceNode> = Vec.new<TraceNode>()
+            for i in 0u64..arg_len {
+                let (r, tr): (Result<std.json.Value, LogicError>, TraceNode) =
+                    trace_node(e, c, c.children[arg_start + i], root, mut frames, mut ctx, depth + 1u64, .None)
+                kids.push(move tr)
+                let v: std.json.Value = match r {
+                    .Ok(val) => val,
+                    .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+                }
+                if !v.is_null() {
+                    return make_ok_trace(c, id, input_val, v, iteration, move kids)
+                }
+            }
+            return make_ok_trace(c, id, input_val, .Null, iteration, move kids)
+        },
+        .Eq | .StrictEq => {
+            let strict: bool = op is .StrictEq
+            let kids: Vec<TraceNode> = Vec.new<TraceNode>()
+            if arg_len < 2u64 {
+                return make_err_trace(c, id, input_val, .InvalidArguments { op: op.name(), message: "expected at least 2 arguments" }, iteration, move kids)
+            }
+            let (r0, tr0): (Result<std.json.Value, LogicError>, TraceNode) =
+                trace_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64, .None)
+            kids.push(move tr0)
+            let first: std.json.Value = match r0 {
+                .Ok(v) => v,
+                .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+            }
+            for i in 1u64..arg_len {
+                let (ri, tri): (Result<std.json.Value, LogicError>, TraceNode) =
+                    trace_node(e, c, c.children[arg_start + i], root, mut frames, mut ctx, depth + 1u64, .None)
+                kids.push(move tri)
+                let cur: std.json.Value = match ri {
+                    .Ok(v) => v,
+                    .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+                }
+                let eq_res: Result<bool, LogicError> = if strict {
+                    try strict_eq(first, cur, ctx.limits.max_depth)
+                } else {
+                    try loose_eq(first, cur, ctx.config, ctx.limits.max_depth)
+                }
+                match eq_res {
+                    .Ok(false) => return make_ok_trace(c, id, input_val, .Bool { value: false }, iteration, move kids),
+                    .Ok(true) => (),
+                    .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+                }
+            }
+            return make_ok_trace(c, id, input_val, .Bool { value: true }, iteration, move kids)
+        },
+        .Ne | .StrictNe => {
+            let strict: bool = op is .StrictNe
+            let kids: Vec<TraceNode> = Vec.new<TraceNode>()
+            if arg_len < 2u64 {
+                return make_err_trace(c, id, input_val, .InvalidArguments { op: op.name(), message: "expected at least 2 arguments" }, iteration, move kids)
+            }
+            let (r0, tr0): (Result<std.json.Value, LogicError>, TraceNode) =
+                trace_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64, .None)
+            kids.push(move tr0)
+            let a: std.json.Value = match r0 {
+                .Ok(v) => v,
+                .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+            }
+            let (r1, tr1): (Result<std.json.Value, LogicError>, TraceNode) =
+                trace_node(e, c, c.children[arg_start + 1u64], root, mut frames, mut ctx, depth + 1u64, .None)
+            kids.push(move tr1)
+            let b: std.json.Value = match r1 {
+                .Ok(v) => v,
+                .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+            }
+            let eq_res: Result<bool, LogicError> = if strict {
+                try strict_eq(a, b, ctx.limits.max_depth)
+            } else {
+                try loose_eq(a, b, ctx.config, ctx.limits.max_depth)
+            }
+            return match eq_res {
+                .Ok(eq) => make_ok_trace(c, id, input_val, .Bool { value: !eq }, iteration, move kids),
+                .Err(err) => make_err_trace(c, id, input_val, err, iteration, move kids),
+            }
+        },
+        .Gt | .Ge | .Lt | .Le => {
+            let kids: Vec<TraceNode> = Vec.new<TraceNode>()
+            if arg_len < 2u64 {
+                return make_err_trace(c, id, input_val, .InvalidArguments { op: op.name(), message: "expected at least 2 arguments" }, iteration, move kids)
+            }
+            let (r0, tr0): (Result<std.json.Value, LogicError>, TraceNode) =
+                trace_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64, .None)
+            kids.push(move tr0)
+            let prev: std.json.Value = match r0 {
+                .Ok(v) => v,
+                .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+            }
+            for i in 1u64..arg_len {
+                let (ri, tri): (Result<std.json.Value, LogicError>, TraceNode) =
+                    trace_node(e, c, c.children[arg_start + i], root, mut frames, mut ctx, depth + 1u64, .None)
+                kids.push(move tri)
+                let cur: std.json.Value = match ri {
+                    .Ok(v) => v,
+                    .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+                }
+                let cmp_res: Result<bool, LogicError> = try compare_ordered(prev, cur, op, ctx.config)
+                match cmp_res {
+                    .Ok(false) => return make_ok_trace(c, id, input_val, .Bool { value: false }, iteration, move kids),
+                    .Ok(true) => prev = move cur,
+                    .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+                }
+            }
+            return make_ok_trace(c, id, input_val, .Bool { value: true }, iteration, move kids)
+        },
+        .Map => return trace_map(e, c, id, arg_start, arg_len, input_val, root, mut frames, mut ctx, depth, iteration),
+        .Filter => return trace_filter(e, c, id, arg_start, arg_len, input_val, root, mut frames, mut ctx, depth, iteration),
+        .Reduce => return trace_reduce(e, c, id, arg_start, arg_len, input_val, root, mut frames, mut ctx, depth, iteration),
+        .All | .None | .Some => return trace_quantifier(e, c, id, op, arg_start, arg_len, input_val, root, mut frames, mut ctx, depth, iteration),
+        _ => (),
+    }
+
+    // Eager operators (`+`, `-`, `*`, `/`, `%`, `min`, `max`, `!`, `!!`, `cat`, `substr`,
+    // `in`, `merge`, `missing`, `missing_some`, `exists`, dynamic `var`/`val`, `log`, `type`):
+    // trace evaluated child arguments and delegate final operator semantics to `eval_node` via
+    // a synthetic single-node evaluation over already-evaluated literal args so no side effects
+    // or steps are double-executed.
+    let kids: Vec<TraceNode> = Vec.with_capacity<TraceNode>(arg_len)
+    let eval_args: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(arg_len)
+    let eager_count: u64 = if (op is .Not | .BoolCast | .Log | .Type) && arg_len > 1u64 {
+        1u64
+    } else if (op is .Var) && arg_len >= 2u64 {
+        // Dynamic `var` with lazy default: trace arg 0 first, only trace arg 1 on miss!
+        return trace_dynamic_var(e, c, id, arg_start, arg_len, input_val, root, mut frames, mut ctx, depth, iteration)
+    } else {
+        arg_len
+    }
+    for i in 0u64..eager_count {
+        let (r, tr): (Result<std.json.Value, LogicError>, TraceNode) =
+            trace_node(e, c, c.children[arg_start + i], root, mut frames, mut ctx, depth + 1u64, .None)
+        kids.push(move tr)
+        match r {
+            .Ok(v) => eval_args.push(move v),
+            .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+        }
+    }
+
+    // Build a tiny 1-op arena with evaluated literal children to invoke the exact same operator logic!
+    let sb: ArenaBuilder = ArenaBuilder.new()
+    let lit_ids: Vec<u64> = Vec.with_capacity<u64>(eval_args.len())
+    for av in move eval_args {
+        lit_ids.push(sb.push_node(.Literal { value: move av }))
+    }
+    let span: (u64, u64) = sb.push_children(move lit_ids)
+    let op_id: u64 = sb.push_node(.Op { op, arg_start: span.0, arg_len: span.1, single_literal_array })
+    let mini: CompiledLogic = sb.finish(op_id)
+
+    // Evaluate with an isolated step budget so synthetic wrapper overhead (`1 + eager_count`)
+    // never causes false `MaxStepsExceeded` while preserving exact collection-scan charges and logs.
+    let overhead: u64 = 1u64 + eager_count
+    let remaining: u64 = if ctx.limits.max_steps >= ctx.steps { ctx.limits.max_steps - ctx.steps } else { 0u64 }
+    let mini_max_steps: u64 = if remaining > std.u64.MAX - overhead { std.u64.MAX } else { remaining + overhead }
+    let mini_limits: EvalLimits = EvalLimits {
+        max_steps: mini_max_steps,
+        max_depth: ctx.limits.max_depth,
+        max_output_items: ctx.limits.max_output_items,
+    }
+    let mini_ctx: EvalContext = EvalContext.with_config(ctx.config, mini_limits)
+    let res: Result<std.json.Value, LogicError> = try eval_node(e, mini, op_id, root, mut frames, mut mini_ctx, depth)
+    let extra_steps: u64 = if mini_ctx.steps > overhead { mini_ctx.steps - overhead } else { 0u64 }
+    for log_item in move mini_ctx.logs {
+        let log_res: Result<(), LogicError> = try ctx.push_log(log_item)
+        match log_res {
+            .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+            .Ok(_) => (),
+        }
+    }
+    if extra_steps > 0u64 {
+        let ch_res: Result<(), LogicError> = try ctx.charge(extra_steps)
+        match ch_res {
+            .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+            .Ok(_) => (),
+        }
+    }
+    match res {
+        .Ok(v) => make_ok_trace(c, id, input_val, v, iteration, move kids),
+        .Err(err) => match err {
+            .MaxStepsExceeded { .. } => make_err_trace(c, id, input_val, .MaxStepsExceeded { limit: ctx.limits.max_steps }, iteration, move kids),
+            _ => make_err_trace(c, id, input_val, err, iteration, move kids),
+        },
+    }
+}
+
+priv fn trace_dynamic_var(
+    e: Engine,
+    c: CompiledLogic,
+    id: u64,
+    arg_start: u64,
+    arg_len: u64,
+    input_val: std.json.Value,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+    iteration: Option<u64>,
+) -> (Result<std.json.Value, LogicError>, TraceNode) needs { CustomOps } {
+    let kids: Vec<TraceNode> = Vec.new<TraceNode>()
+    let (r0, tr0): (Result<std.json.Value, LogicError>, TraceNode) =
+        trace_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64, .None)
+    kids.push(move tr0)
+    let path_v: std.json.Value = match r0 {
+        .Ok(v) => v,
+        .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+    }
+    let scope_val: std.json.Value = current_scope_value(root, frames)
+    let hit: Option<std.json.Value> = match path_v {
+        .Null => .Some(scope_val),
+        .Str { value } => {
+            if value.len() == 0u64 {
+                .Some(scope_val)
+            } else {
+                match scope_val.get_view(value) {
+                    .Some(v) => .Some(v.to_owned()),
+                    .None => traverse_dotted_path(scope_val, value),
+                }
+            }
+        },
+        .Number { value } => traverse_dotted_path(scope_val, value.text),
+        .List { items } => {
+            if items.len() == 0u64 {
+                .Some(scope_val)
+            } else {
+    let cur: std.json.Value = scope_val
+    let ok: bool = for i in 0u64..items.len() {
+        let s: str = value_to_string(items.get(i))
+        let next_opt: Option<std.json.Value> = match cur {
+            .Object { .. } => match cur.get_view(s) {
+                .Some(v) => .Some(v.to_owned()),
+                .None => .None,
+            },
+            .List { .. } => match parse_array_index(s) {
+                .Some(idx) => match cur.at_view(idx) {
+                    .Some(v) => .Some(v.to_owned()),
+                    .None => .None,
+                },
+                .None => .None,
+            },
+            _ => .None,
+        }
+        match next_opt {
+            .Some(nxt) => cur = move nxt,
+            .None => break false,
+        }
+    } else {
+        true
+    }
+    if ok { .Some(cur) } else { .None }
+            }
+        },
+        _ => .None,
+    }
+    match hit {
+        .Some(v) => make_ok_trace(c, id, input_val, v, iteration, move kids),
+        .None => {
+            if arg_len >= 2u64 {
+                let (dr, dtr): (Result<std.json.Value, LogicError>, TraceNode) =
+                    trace_node(e, c, c.children[arg_start + 1u64], root, mut frames, mut ctx, depth + 1u64, .None)
+                kids.push(move dtr)
+                match dr {
+                    .Ok(v) => make_ok_trace(c, id, input_val, v, iteration, move kids),
+                    .Err(err) => make_err_trace(c, id, input_val, err, iteration, move kids),
+                }
+            } else {
+                match ctx.config.missing_var {
+                    .ReturnNull => make_ok_trace(c, id, input_val, .Null, iteration, move kids),
+                    .Error => make_err_trace(c, id, input_val, .VariableNotFound { path: value_to_string(path_v) }, iteration, move kids),
+                }
+            }
+        },
+    }
+}
+
+priv fn trace_map(
+    e: Engine,
+    c: CompiledLogic,
+    id: u64,
+    arg_start: u64,
+    arg_len: u64,
+    input_val: std.json.Value,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+    iteration: Option<u64>,
+) -> (Result<std.json.Value, LogicError>, TraceNode) needs { CustomOps } {
+    let kids: Vec<TraceNode> = Vec.new<TraceNode>()
+    if arg_len < 2u64 {
+        return make_err_trace(c, id, input_val, .InvalidArguments { op: "map", message: "expected 2 arguments" }, iteration, move kids)
+    }
+    let (sr, str_tr): (Result<std.json.Value, LogicError>, TraceNode) =
+        trace_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64, .None)
+    kids.push(move str_tr)
+    let src: std.json.Value = match sr {
+        .Ok(v) => v,
+        .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+    }
+    let body_id: u64 = c.children[arg_start + 1u64]
+    let saved_depth: u64 = frames.len()
+    defer {
+        frames.truncate(saved_depth)
+    }
+    match src {
+        .Null => make_ok_trace(c, id, input_val, value_list_from_vec(Vec.new<std.json.Value>()), iteration, move kids),
+        .List { items } => {
+            let n: u64 = items.len()
+            let ch: Result<(), LogicError> = try { ctx.charge(n)?; ctx.check_output(n)? }
+            match ch {
+                .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+                .Ok(_) => (),
+            }
+            let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(n)
+            for i in 0u64..n {
+                frames.push(.Data { value: items.get(i).clone(), index: .Some(i), key: .None })
+                let (br, btr): (Result<std.json.Value, LogicError>, TraceNode) =
+                    trace_node(e, c, body_id, root, mut frames, mut ctx, depth + 1u64, .Some(i))
+                frames.truncate(saved_depth)
+                kids.push(move btr)
+                match br {
+                    .Ok(v) => out.push(move v),
+                    .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+                }
+            }
+            make_ok_trace(c, id, input_val, value_list_from_vec(move out), iteration, move kids)
+        },
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ch: Result<(), LogicError> = try { ctx.charge(n)?; ctx.check_output(n)? }
+            match ch {
+                .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+                .Ok(_) => (),
+            }
+            let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(n)
+            for i in 0u64..n {
+                frames.push(.Data { value: values.get(i).clone(), index: .Some(i), key: .Some(keys.get(i).clone()) })
+                let (br, btr): (Result<std.json.Value, LogicError>, TraceNode) =
+                    trace_node(e, c, body_id, root, mut frames, mut ctx, depth + 1u64, .Some(i))
+                frames.truncate(saved_depth)
+                kids.push(move btr)
+                match br {
+                    .Ok(v) => out.push(move v),
+                    .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+                }
+            }
+            make_ok_trace(c, id, input_val, value_list_from_vec(move out), iteration, move kids)
+        },
+        _ => {
+            let ch: Result<(), LogicError> = try ctx.check_output(1u64)
+            match ch {
+                .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+                .Ok(_) => (),
+            }
+            frames.push(.Data { value: src, index: .Some(0u64), key: .None })
+            let (br, btr): (Result<std.json.Value, LogicError>, TraceNode) =
+                trace_node(e, c, body_id, root, mut frames, mut ctx, depth + 1u64, .Some(0u64))
+            frames.truncate(saved_depth)
+            kids.push(move btr)
+            match br {
+                .Ok(v) => {
+                    let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(1u64)
+                    out.push(move v)
+                    make_ok_trace(c, id, input_val, value_list_from_vec(move out), iteration, move kids)
+                },
+                .Err(err) => make_err_trace(c, id, input_val, err, iteration, move kids),
+            }
+        },
+    }
+}
+
+priv fn trace_filter(
+    e: Engine,
+    c: CompiledLogic,
+    id: u64,
+    arg_start: u64,
+    arg_len: u64,
+    input_val: std.json.Value,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+    iteration: Option<u64>,
+) -> (Result<std.json.Value, LogicError>, TraceNode) needs { CustomOps } {
+    let kids: Vec<TraceNode> = Vec.new<TraceNode>()
+    if arg_len < 2u64 {
+        return make_err_trace(c, id, input_val, .InvalidArguments { op: "filter", message: "expected 2 arguments" }, iteration, move kids)
+    }
+    let (sr, str_tr): (Result<std.json.Value, LogicError>, TraceNode) =
+        trace_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64, .None)
+    kids.push(move str_tr)
+    let src: std.json.Value = match sr {
+        .Ok(v) => v,
+        .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+    }
+    let pred_id: u64 = c.children[arg_start + 1u64]
+    let saved_depth: u64 = frames.len()
+    defer {
+        frames.truncate(saved_depth)
+    }
+    match src {
+        .Null => make_ok_trace(c, id, input_val, value_list_from_vec(Vec.new<std.json.Value>()), iteration, move kids),
+        .List { items } => {
+            let n: u64 = items.len()
+            let ch: Result<(), LogicError> = try ctx.charge(n)
+            match ch {
+                .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+                .Ok(_) => (),
+            }
+            let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            for i in 0u64..n {
+                let item: std.json.Value = items.get(i).clone()
+                frames.push(.Data { value: item.clone(), index: .Some(i), key: .None })
+                let (pr, ptr): (Result<std.json.Value, LogicError>, TraceNode) =
+                    trace_node(e, c, pred_id, root, mut frames, mut ctx, depth + 1u64, .Some(i))
+                frames.truncate(saved_depth)
+                kids.push(move ptr)
+                let pv: std.json.Value = match pr {
+                    .Ok(v) => v,
+                    .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+                }
+                if is_truthy_with(pv, ctx.config.truthiness) {
+                    let chk: Result<(), LogicError> = try ctx.check_output(out.len() + 1u64)
+                    match chk {
+                        .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+                        .Ok(_) => (),
+                    }
+                    out.push(move item)
+                }
+            }
+            make_ok_trace(c, id, input_val, value_list_from_vec(move out), iteration, move kids)
+        },
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ch: Result<(), LogicError> = try ctx.charge(n)
+            match ch {
+                .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+                .Ok(_) => (),
+            }
+            let ob: std.json.ObjectBuilder = std.json.object()
+            let kept: u64 = 0u64
+            for i in 0u64..n {
+                let k: str = keys.get(i).clone()
+                let v: std.json.Value = values.get(i).clone()
+                frames.push(.Data { value: v.clone(), index: .Some(i), key: .Some(k.clone()) })
+                let (pr, ptr): (Result<std.json.Value, LogicError>, TraceNode) =
+                    trace_node(e, c, pred_id, root, mut frames, mut ctx, depth + 1u64, .Some(i))
+                frames.truncate(saved_depth)
+                kids.push(move ptr)
+                let pv: std.json.Value = match pr {
+                    .Ok(val) => val,
+                    .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+                }
+                if is_truthy_with(pv, ctx.config.truthiness) {
+                    kept += 1u64
+                    let chk: Result<(), LogicError> = try ctx.check_output(kept)
+                    match chk {
+                        .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+                        .Ok(_) => (),
+                    }
+                    ob.push(k, v)
+                }
+            }
+            make_ok_trace(c, id, input_val, ob.finish(), iteration, move kids)
+        },
+        _ => make_err_trace(c, id, input_val, .InvalidArguments { op: "filter", message: "expected array, object, or null" }, iteration, move kids),
+    }
+}
+
+priv fn trace_reduce(
+    e: Engine,
+    c: CompiledLogic,
+    id: u64,
+    arg_start: u64,
+    arg_len: u64,
+    input_val: std.json.Value,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+    iteration: Option<u64>,
+) -> (Result<std.json.Value, LogicError>, TraceNode) needs { CustomOps } {
+    let kids: Vec<TraceNode> = Vec.new<TraceNode>()
+    if arg_len < 2u64 {
+        return make_err_trace(c, id, input_val, .InvalidArguments { op: "reduce", message: "expected 2 or 3 arguments" }, iteration, move kids)
+    }
+    let init: std.json.Value = if arg_len >= 3u64 {
+        let (ir, itr): (Result<std.json.Value, LogicError>, TraceNode) =
+            trace_node(e, c, c.children[arg_start + 2u64], root, mut frames, mut ctx, depth + 1u64, .None)
+        kids.push(move itr)
+        match ir {
+            .Ok(v) => v,
+            .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+        }
+    } else {
+        .Null
+    }
+    let (sr, str_tr): (Result<std.json.Value, LogicError>, TraceNode) =
+        trace_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64, .None)
+    kids.push(move str_tr)
+    let src: std.json.Value = match sr {
+        .Ok(v) => v,
+        .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+    }
+    let body_id: u64 = c.children[arg_start + 1u64]
+    let saved_depth: u64 = frames.len()
+    defer {
+        frames.truncate(saved_depth)
+    }
+    match src {
+        .List { items } => {
+            let n: u64 = items.len()
+            if n == 0u64 {
+                return make_ok_trace(c, id, input_val, init, iteration, move kids)
+            }
+            let ch: Result<(), LogicError> = try ctx.charge(n)
+            match ch {
+                .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+                .Ok(_) => (),
+            }
+            let acc: std.json.Value = move init
+            for i in 0u64..n {
+                frames.push(.Reduce { current: items.get(i).clone(), accumulator: move acc })
+                let (br, btr): (Result<std.json.Value, LogicError>, TraceNode) =
+                    trace_node(e, c, body_id, root, mut frames, mut ctx, depth + 1u64, .Some(i))
+                frames.truncate(saved_depth)
+                kids.push(move btr)
+                match br {
+                    .Ok(v) => acc = move v,
+                    .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+                }
+            }
+            make_ok_trace(c, id, input_val, acc, iteration, move kids)
+        },
+        .Object { values, .. } => {
+            let n: u64 = values.len()
+            if n == 0u64 {
+                return make_ok_trace(c, id, input_val, init, iteration, move kids)
+            }
+            let ch: Result<(), LogicError> = try ctx.charge(n)
+            match ch {
+                .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+                .Ok(_) => (),
+            }
+            let acc: std.json.Value = move init
+            for i in 0u64..n {
+                frames.push(.Reduce { current: values.get(i).clone(), accumulator: move acc })
+                let (br, btr): (Result<std.json.Value, LogicError>, TraceNode) =
+                    trace_node(e, c, body_id, root, mut frames, mut ctx, depth + 1u64, .Some(i))
+                frames.truncate(saved_depth)
+                kids.push(move btr)
+                match br {
+                    .Ok(v) => acc = move v,
+                    .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+                }
+            }
+            make_ok_trace(c, id, input_val, acc, iteration, move kids)
+        },
+        _ => make_ok_trace(c, id, input_val, init, iteration, move kids),
+    }
+}
+
+priv fn trace_quantifier(
+    e: Engine,
+    c: CompiledLogic,
+    id: u64,
+    op: OpKind,
+    arg_start: u64,
+    arg_len: u64,
+    input_val: std.json.Value,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+    iteration: Option<u64>,
+) -> (Result<std.json.Value, LogicError>, TraceNode) needs { CustomOps } {
+    let kids: Vec<TraceNode> = Vec.new<TraceNode>()
+    if arg_len < 2u64 {
+        return make_err_trace(c, id, input_val, .InvalidArguments { op: op.name(), message: "expected 2 arguments" }, iteration, move kids)
+    }
+    let empty_ans: bool = op is .None
+    let short_on: bool = !(op is .All)
+    let (sr, str_tr): (Result<std.json.Value, LogicError>, TraceNode) =
+        trace_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64, .None)
+    kids.push(move str_tr)
+    let src: std.json.Value = match sr {
+        .Ok(v) => v,
+        .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+    }
+    let pred_id: u64 = c.children[arg_start + 1u64]
+    let saved_depth: u64 = frames.len()
+    defer {
+        frames.truncate(saved_depth)
+    }
+    match src {
+        .List { items } => {
+            let n: u64 = items.len()
+            if n == 0u64 {
+                return make_ok_trace(c, id, input_val, .Bool { value: empty_ans }, iteration, move kids)
+            }
+            let ch: Result<(), LogicError> = try ctx.charge(n)
+            match ch {
+                .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+                .Ok(_) => (),
+            }
+            for i in 0u64..n {
+                frames.push(.Data { value: items.get(i).clone(), index: .Some(i), key: .None })
+                let (pr, ptr): (Result<std.json.Value, LogicError>, TraceNode) =
+                    trace_node(e, c, pred_id, root, mut frames, mut ctx, depth + 1u64, .Some(i))
+                frames.truncate(saved_depth)
+                kids.push(move ptr)
+                let pv: std.json.Value = match pr {
+                    .Ok(v) => v,
+                    .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+                }
+                if is_truthy_with(pv, ctx.config.truthiness) == short_on {
+                    return make_ok_trace(c, id, input_val, .Bool { value: op is .Some }, iteration, move kids)
+                }
+            }
+            make_ok_trace(c, id, input_val, .Bool { value: !(op is .Some) }, iteration, move kids)
+        },
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            if n == 0u64 {
+                return make_ok_trace(c, id, input_val, .Bool { value: empty_ans }, iteration, move kids)
+            }
+            let ch: Result<(), LogicError> = try ctx.charge(n)
+            match ch {
+                .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+                .Ok(_) => (),
+            }
+            for i in 0u64..n {
+                frames.push(.Data { value: values.get(i).clone(), index: .Some(i), key: .Some(keys.get(i).clone()) })
+                let (pr, ptr): (Result<std.json.Value, LogicError>, TraceNode) =
+                    trace_node(e, c, pred_id, root, mut frames, mut ctx, depth + 1u64, .Some(i))
+                frames.truncate(saved_depth)
+                kids.push(move ptr)
+                let pv: std.json.Value = match pr {
+                    .Ok(v) => v,
+                    .Err(err) => return make_err_trace(c, id, input_val, err, iteration, move kids),
+                }
+                if is_truthy_with(pv, ctx.config.truthiness) == short_on {
+                    return make_ok_trace(c, id, input_val, .Bool { value: op is .Some }, iteration, move kids)
+                }
+            }
+            make_ok_trace(c, id, input_val, .Bool { value: !(op is .Some) }, iteration, move kids)
+        },
+        _ => make_ok_trace(c, id, input_val, .Bool { value: empty_ans }, iteration, move kids),
+    }
+}
+
+// --- JSON Serialization via `std.json.Writer` ---
+
+priv fn write_trace_node(mut w: std.json.Writer, tr: TraceNode) {
+    w.begin_object()
+    w.field_u64("node_id", tr.node_id)
+    w.field_str("op", tr.op)
+    w.field("expression", tr.expression)
+    w.field("input", tr.input)
+    w.field("result", tr.result)
+    match tr.error {
+        .Some(msg) => w.field_str("error", msg),
+        .None => (),
+    }
+    match tr.iteration {
+        .Some(idx) => w.field_u64("iteration", idx),
+        .None => (),
+    }
+    w.key("children")
+    w.begin_array()
+    for child in tr.children {
+        write_trace_node(mut w, child)
+    }
+    w.end_array()
+    w.end_object()
+}
+
+/// Serializes a `TraceNode` tree into compact RFC 8259 JSON using `std.json.Writer`.
+pub fn trace_to_json(trace: TraceNode) -> str {
+    let w: std.json.Writer = std.json.Writer.with_capacity(256u64)
+    write_trace_node(mut w, trace)
+    w.finish()
+}
+
+/// Converts a `TraceNode` tree into a `std.json.Value`.
+pub fn trace_to_value(trace: TraceNode) -> std.json.Value {
+    let text: str = trace_to_json(trace)
+    std.json.Value.parse(text) ?? .Null
+}

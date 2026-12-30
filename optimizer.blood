@@ -1,0 +1,865 @@
+/// Static optimizer and variable dependency analyzer for pre-compiled `CompiledLogic` trees.
+///
+/// - `extract_variables(compiled)` statically discovers all root data paths referenced by
+///   `var`, `val`, `exists`, `missing`, and `missing_some` (deduplicated, deterministic order).
+/// - `optimize(compiled)` performs constant folding (for pure subtrees without `var`/`missing`/
+///   `log`/custom ops), dead-branch elimination on `if`/`?:`, identity/absorbing simplification
+///   on `and`/`or`/`??`, `!`/`!!` strength reduction, partial folding of `cat`/`+`/`*`, and
+///   final arena compaction.
+namespace json_logic
+
+/// Records `path` into `out` if non-empty and not already present in `seen`.
+priv fn record_var_path(mut seen: std.SecureMap<str, bool>, mut out: Vec<str>, path: str) {
+    if path.len() == 0u64 {
+        return
+    }
+    if !seen.contains(path) {
+        seen.insert(path.clone(), true)
+        out.push(path.clone())
+    }
+}
+
+/// Extracts all statically referenced root data variable paths from `compiled` (`var`, `val`,
+/// `exists`, `missing`, `missing_some`), deduplicated in deterministic encounter order.
+///
+/// Iterator-local variables (`{"var": ""}`, `{"var": "current"}`, `{"var": "accumulator"}`,
+/// item fields inside `map`/`filter`/`reduce`/`all`/`some`/`none`) are excluded, while
+/// up-level `{"val": [[level], "field"]}` references that climb to the root scope are included.
+pub fn extract_variables(compiled: CompiledLogic) -> Vec<str> {
+    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(pure_sip_key())
+    let out: Vec<str> = Vec.new<str>()
+    if !compiled.nodes.is_empty() {
+        walk_vars(compiled, compiled.root, 0u64, false, mut seen, mut out, 0u64)
+    }
+    out
+}
+
+/// Extracts all statically referenced variable paths from `compiled`, including item-scoped
+/// field paths inside iterators (still excluding empty `""`, `current`, `accumulator`, and
+/// iterator metadata `index`/`key`).
+pub fn extract_all_variables(compiled: CompiledLogic) -> Vec<str> {
+    let seen: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(pure_sip_key())
+    let out: Vec<str> = Vec.new<str>()
+    if !compiled.nodes.is_empty() {
+        walk_vars(compiled, compiled.root, 0u64, true, mut seen, mut out, 0u64)
+    }
+    out
+}
+
+/// Extracts static path strings from the argument of `missing` or the keys slot of `missing_some`
+/// (handles literal strings, literal string arrays, `merge`, and `if` branches).
+priv fn extract_missing_key_expr(
+    c: CompiledLogic,
+    id: u64,
+    mut seen: std.SecureMap<str, bool>,
+    mut out: Vec<str>,
+    depth: u64,
+) {
+    if id >= c.nodes.len() || depth > 256u64 {
+        return
+    }
+    match c.nodes[id] {
+        .Literal { value } => match value {
+            .Str { value: s } => record_var_path(mut seen, mut out, s),
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    match items.get(i) {
+                        .Str { value: s } => record_var_path(mut seen, mut out, s),
+                        _ => (),
+                    }
+                }
+            },
+            _ => (),
+        },
+        .ArrayExpr { start, len } => {
+            for i in 0u64..len {
+                extract_missing_key_expr(c, c.children[start + i], mut seen, mut out, depth + 1u64)
+            }
+        },
+        .Op { op, arg_start, arg_len, .. } => match op {
+            .Merge => {
+                for i in 0u64..arg_len {
+                    extract_missing_key_expr(c, c.children[arg_start + i], mut seen, mut out, depth + 1u64)
+                }
+            },
+            .If => {
+                let i: u64 = 0u64
+                while i < arg_len {
+                    if i + 1u64 == arg_len {
+                        extract_missing_key_expr(c, c.children[arg_start + i], mut seen, mut out, depth + 1u64)
+                        break
+                    }
+                    // Branch value at i + 1
+                    extract_missing_key_expr(c, c.children[arg_start + i + 1u64], mut seen, mut out, depth + 1u64)
+                    i += 2u64
+                }
+            },
+            _ => (),
+        },
+        _ => (),
+    }
+}
+
+priv fn walk_vars(
+    c: CompiledLogic,
+    id: u64,
+    scope_depth: u64,
+    include_local: bool,
+    mut seen: std.SecureMap<str, bool>,
+    mut out: Vec<str>,
+    depth: u64,
+) {
+    if id >= c.nodes.len() || depth > 256u64 {
+        return
+    }
+    match c.nodes[id] {
+        .Literal { .. } => (),
+        .ArrayExpr { start, len } => {
+            for i in 0u64..len {
+                walk_vars(c, c.children[start + i], scope_depth, include_local, mut seen, mut out, depth + 1u64)
+            }
+        },
+        .ObjectExpr { child_start, len, .. } => {
+            for i in 0u64..len {
+                walk_vars(c, c.children[child_start + i], scope_depth, include_local, mut seen, mut out, depth + 1u64)
+            }
+        },
+        .VarLit { seg_len, raw_path, default_node, is_val, scope_level, meta, .. } => {
+            if meta is .None && seg_len > 0u64 {
+                if scope_depth == 0u64 {
+                    record_var_path(mut seen, mut out, raw_path)
+                } else if is_val && scope_level > 0u64 {
+                    let climb: u64 = (scope_level + 1u64) / 2u64
+                    if climb >= scope_depth {
+                        record_var_path(mut seen, mut out, raw_path)
+                    } else if include_local {
+                        record_var_path(mut seen, mut out, raw_path)
+                    }
+                } else if include_local {
+                    if raw_path != "current"
+                        && raw_path != "accumulator"
+                        && !raw_path.starts_with("current.")
+                        && !raw_path.starts_with("accumulator.")
+                    {
+                        record_var_path(mut seen, mut out, raw_path)
+                    }
+                }
+            }
+            match default_node {
+                .Some(d) => walk_vars(c, d, scope_depth, include_local, mut seen, mut out, depth + 1u64),
+                .None => (),
+            }
+        },
+        .Op { op, arg_start, arg_len, .. } => match op {
+            .Missing => {
+                for i in 0u64..arg_len {
+                    let cid: u64 = c.children[arg_start + i]
+                    if scope_depth == 0u64 || include_local {
+                        extract_missing_key_expr(c, cid, mut seen, mut out, depth + 1u64)
+                    }
+                    walk_vars(c, cid, scope_depth, include_local, mut seen, mut out, depth + 1u64)
+                }
+            },
+            .MissingSome => {
+                if arg_len >= 1u64 {
+                    walk_vars(c, c.children[arg_start], scope_depth, include_local, mut seen, mut out, depth + 1u64)
+                }
+                if arg_len >= 2u64 {
+                    let keys_id: u64 = c.children[arg_start + 1u64]
+                    if scope_depth == 0u64 || include_local {
+                        extract_missing_key_expr(c, keys_id, mut seen, mut out, depth + 1u64)
+                    }
+                    walk_vars(c, keys_id, scope_depth, include_local, mut seen, mut out, depth + 1u64)
+                }
+            },
+            .Exists => {
+                if (scope_depth == 0u64 || include_local) && arg_len >= 1u64 {
+                    if arg_len == 1u64 {
+                        match c.nodes[c.children[arg_start]] {
+                            .Literal { value } => match value {
+                                .Str { value: s } => record_var_path(mut seen, mut out, s),
+                                .List { items } => {
+                                    let joined: str = ""
+                                    let ok: bool = items.len() > 0u64
+                                    for j in 0u64..items.len() {
+                                        match items.get(j) {
+                                            .Str { value: s } => {
+                                                if j > 0u64 { joined.push(".") }
+                                                joined.push(s)
+                                            },
+                                            _ => ok = false,
+                                        }
+                                    }
+                                    if ok { record_var_path(mut seen, mut out, joined) }
+                                },
+                                _ => (),
+                            },
+                            _ => (),
+                        }
+                    } else {
+                        let joined: str = ""
+                        let ok: bool = true
+                        for i in 0u64..arg_len {
+                            match c.nodes[c.children[arg_start + i]] {
+                                .Literal { value } => match value {
+                                    .Str { value: s } => {
+                                        if i > 0u64 { joined.push(".") }
+                                        joined.push(s)
+                                    },
+                                    _ => ok = false,
+                                },
+                                _ => ok = false,
+                            }
+                        }
+                        if ok { record_var_path(mut seen, mut out, joined) }
+                    }
+                }
+                for i in 0u64..arg_len {
+                    walk_vars(c, c.children[arg_start + i], scope_depth, include_local, mut seen, mut out, depth + 1u64)
+                }
+            },
+            .Map | .Filter | .All | .None | .Some => {
+                if arg_len >= 1u64 {
+                    walk_vars(c, c.children[arg_start], scope_depth, include_local, mut seen, mut out, depth + 1u64)
+                }
+                if arg_len >= 2u64 {
+                    walk_vars(c, c.children[arg_start + 1u64], scope_depth + 1u64, include_local, mut seen, mut out, depth + 1u64)
+                }
+            },
+            .Reduce => {
+                if arg_len >= 1u64 {
+                    walk_vars(c, c.children[arg_start], scope_depth, include_local, mut seen, mut out, depth + 1u64)
+                }
+                if arg_len >= 3u64 {
+                    walk_vars(c, c.children[arg_start + 2u64], scope_depth, include_local, mut seen, mut out, depth + 1u64)
+                }
+                if arg_len >= 2u64 {
+                    walk_vars(c, c.children[arg_start + 1u64], scope_depth + 1u64, include_local, mut seen, mut out, depth + 1u64)
+                }
+            },
+            _ => {
+                for i in 0u64..arg_len {
+                    walk_vars(c, c.children[arg_start + i], scope_depth, include_local, mut seen, mut out, depth + 1u64)
+                }
+            },
+        },
+        .Custom { arg_start, arg_len, .. } => {
+            for i in 0u64..arg_len {
+                walk_vars(c, c.children[arg_start + i], scope_depth, include_local, mut seen, mut out, depth + 1u64)
+            }
+        },
+    }
+}
+
+// --- Static Optimizer ---
+
+/// Optimizes a compiled JSONLogic AST under default `EvalConfig`, returning a freshly compacted `CompiledLogic`.
+///
+/// Guarantees semantic equivalence: `eval(compiled, data) == eval(optimize(compiled), data)`.
+pub fn optimize(compiled: CompiledLogic) -> CompiledLogic {
+    optimize_with_config(compiled, EvalConfig.default())
+}
+
+/// Optimizes a compiled JSONLogic AST under an explicit `EvalConfig`.
+pub fn optimize_with_config(compiled: CompiledLogic, config: EvalConfig) -> CompiledLogic {
+    if compiled.nodes.is_empty() {
+        return compiled.clone()
+    }
+    let b: ArenaBuilder = ArenaBuilder.new()
+    let opt_root: u64 = opt_node(compiled, compiled.root, mut b, config, 0u64, 0u64)
+    let raw_opt: CompiledLogic = b.finish(opt_root)
+    compact_arena(raw_opt)
+}
+
+/// Checks whether node `id` inside `b` is completely closed (pure, side-effect free,
+/// and independent of external data outside `bind_depth` enclosing iterators).
+priv fn builder_is_closed(b: ArenaBuilder, id: u64, bind_depth: u64, depth: u64) -> bool {
+    if id >= b.nodes.len() || depth > 256u64 {
+        return false
+    }
+    match b.nodes[id] {
+        .Literal { .. } => true,
+        .ArrayExpr { start, len } => {
+            for i in 0u64..len {
+                if !builder_is_closed(b, b.children[start + i], bind_depth, depth + 1u64) {
+                    return false
+                }
+            }
+            true
+        },
+        .ObjectExpr { child_start, len, .. } => {
+            for i in 0u64..len {
+                if !builder_is_closed(b, b.children[child_start + i], bind_depth, depth + 1u64) {
+                    return false
+                }
+            }
+            true
+        },
+        .VarLit { default_node, is_val, scope_level, meta, .. } => {
+            if bind_depth == 0u64 {
+                return false
+            }
+            let closed_scope: bool = if !(meta is .None) {
+                if scope_level == 0u64 || (scope_level % 2u64) == 0u64 {
+                    true
+                } else {
+                    ((scope_level - 1u64) / 2u64) < bind_depth
+                }
+            } else if !is_val || scope_level == 0u64 {
+                true
+            } else {
+                let climb: u64 = (scope_level + 1u64) / 2u64
+                climb < bind_depth
+            }
+            if !closed_scope {
+                return false
+            }
+            match default_node {
+                .Some(d) => builder_is_closed(b, d, bind_depth, depth + 1u64),
+                .None => true,
+            }
+        },
+        .Custom { .. } => false,
+        .Op { op, arg_start, arg_len, .. } => match op {
+            .Var | .Val | .Exists | .Missing | .MissingSome | .Log => false,
+            .Map | .Filter | .All | .None | .Some => {
+                if arg_len < 2u64 { return false }
+                if !builder_is_closed(b, b.children[arg_start], bind_depth, depth + 1u64) {
+                    return false
+                }
+                builder_is_closed(b, b.children[arg_start + 1u64], bind_depth + 1u64, depth + 1u64)
+            },
+            .Reduce => {
+                if arg_len < 2u64 { return false }
+                if !builder_is_closed(b, b.children[arg_start], bind_depth, depth + 1u64) {
+                    return false
+                }
+                if arg_len >= 3u64 && !builder_is_closed(b, b.children[arg_start + 2u64], bind_depth, depth + 1u64) {
+                    return false
+                }
+                builder_is_closed(b, b.children[arg_start + 1u64], bind_depth + 1u64, depth + 1u64)
+            },
+            _ => {
+                for i in 0u64..arg_len {
+                    if !builder_is_closed(b, b.children[arg_start + i], bind_depth, depth + 1u64) {
+                        return false
+                    }
+                }
+                true
+            },
+        },
+    }
+}
+
+/// Evaluates a closed node in `b` at compile time against `null`, returning `.Some(val)` on success.
+priv fn try_fold_builder_node(b: ArenaBuilder, id: u64, config: EvalConfig) -> Option<std.json.Value> {
+    let snap: CompiledLogic = CompiledLogic {
+        nodes: b.nodes.clone(),
+        children: b.children.clone(),
+        segments: b.segments.clone(),
+        obj_keys: b.obj_keys.clone(),
+        root: id,
+    }
+    let engine: Engine = Engine.with_config(config, EvalLimits.default())
+    let res: Result<std.json.Value, LogicError> = try engine.eval(snap, .Null)
+    match move res {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// Extracts literal truthiness of a node in `b` if it is a `RuleNode.Literal`.
+priv fn builder_literal_truthy(b: ArenaBuilder, id: u64, config: EvalConfig) -> Option<bool> {
+    match b.nodes[id] {
+        .Literal { value } => .Some(is_truthy_with(value, config.truthiness)),
+        _ => .None,
+    }
+}
+
+priv fn opt_node(
+    src: CompiledLogic,
+    id: u64,
+    mut b: ArenaBuilder,
+    config: EvalConfig,
+    bind_depth: u64,
+    depth: u64,
+) -> u64 {
+    if id >= src.nodes.len() || depth > 256u64 {
+        return b.push_node(.Literal { value: .Null })
+    }
+    match src.nodes[id] {
+        .Literal { value } => b.push_node(.Literal { value: value.clone() }),
+        .VarLit { seg_start, seg_len, raw_path, default_node, is_val, scope_level, meta } => {
+            let new_def: Option<u64> = match default_node {
+                .Some(d) => .Some(opt_node(src, d, mut b, config, bind_depth, depth + 1u64)),
+                .None => .None,
+            }
+            let segs: Vec<PathSeg> = Vec.with_capacity<PathSeg>(seg_len)
+            for i in 0u64..seg_len {
+                segs.push(src.segments[seg_start + i].clone())
+            }
+            let span: (u64, u64) = b.push_segments(move segs)
+            b.push_node(.VarLit {
+                seg_start: span.0,
+                seg_len: span.1,
+                raw_path: raw_path.clone(),
+                default_node: new_def,
+                is_val,
+                scope_level,
+                meta,
+            })
+        },
+        .ArrayExpr { start, len } => {
+            let cids: Vec<u64> = Vec.with_capacity<u64>(len)
+            let all_lit: bool = true
+            for i in 0u64..len {
+                let nid: u64 = opt_node(src, src.children[start + i], mut b, config, bind_depth, depth + 1u64)
+                if !(b.nodes[nid] is .Literal { .. }) {
+                    all_lit = false
+                }
+                cids.push(nid)
+            }
+            if all_lit {
+                let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                for cid in cids {
+                    match b.nodes[cid] {
+                        .Literal { value } => items.push(value.clone()),
+                        _ => (),
+                    }
+                }
+                b.push_node(.Literal { value: .List { items } })
+            } else {
+                let span: (u64, u64) = b.push_children(move cids)
+                b.push_node(.ArrayExpr { start: span.0, len: span.1 })
+            }
+        },
+        .ObjectExpr { key_start, child_start, len } => {
+            let ks: Vec<str> = Vec.with_capacity<str>(len)
+            let cids: Vec<u64> = Vec.with_capacity<u64>(len)
+            let all_lit: bool = true
+            for i in 0u64..len {
+                ks.push(src.obj_keys[key_start + i].clone())
+                let nid: u64 = opt_node(src, src.children[child_start + i], mut b, config, bind_depth, depth + 1u64)
+                if !(b.nodes[nid] is .Literal { .. }) {
+                    all_lit = false
+                }
+                cids.push(nid)
+            }
+            if all_lit {
+                let ob: std.json.ObjectBuilder = std.json.object()
+                for i in 0u64..len {
+                    match b.nodes[cids[i]] {
+                        .Literal { value } => ob.push(ks[i], value),
+                        _ => (),
+                    }
+                }
+                b.push_node(.Literal { value: ob.finish() })
+            } else {
+                let new_ks: u64 = b.push_obj_keys(move ks)
+                let span: (u64, u64) = b.push_children(move cids)
+                b.push_node(.ObjectExpr { key_start: new_ks, child_start: span.0, len: span.1 })
+            }
+        },
+        .Custom { name, arg_start, arg_len } => {
+            let cids: Vec<u64> = Vec.with_capacity<u64>(arg_len)
+            for i in 0u64..arg_len {
+                cids.push(opt_node(src, src.children[arg_start + i], mut b, config, bind_depth, depth + 1u64))
+            }
+            let span: (u64, u64) = b.push_children(move cids)
+            b.push_node(.Custom { name: name.clone(), arg_start: span.0, arg_len: span.1 })
+        },
+        .Op { op, arg_start, arg_len, single_literal_array } => {
+            opt_builtin_op(src, op, arg_start, arg_len, single_literal_array, mut b, config, bind_depth, depth)
+        },
+    }
+}
+
+priv fn opt_builtin_op(
+    src: CompiledLogic,
+    op: OpKind,
+    arg_start: u64,
+    arg_len: u64,
+    single_literal_array: bool,
+    mut b: ArenaBuilder,
+    config: EvalConfig,
+    bind_depth: u64,
+    depth: u64,
+) -> u64 {
+    // 1. Optimize children with accurate binding depth for iterator bodies
+    let cids: Vec<u64> = Vec.with_capacity<u64>(arg_len)
+    for i in 0u64..arg_len {
+        let child_bind: u64 = if i == 1u64 && (op is .Map | .Filter | .Reduce | .All | .None | .Some) {
+            bind_depth + 1u64
+        } else {
+            bind_depth
+        }
+        cids.push(opt_node(src, src.children[arg_start + i], mut b, config, child_bind, depth + 1u64))
+    }
+
+    // 2. Dead-branch elimination for `if` / `?:`
+    if op is .If {
+        return opt_if(move cids, mut b, config)
+    }
+
+    // 3. Identity & absorbing elimination for `and` / `or`
+    if op is .And {
+        return opt_bool_chain(.And, false, move cids, mut b, config)
+    }
+    if op is .Or {
+        return opt_bool_chain(.Or, true, move cids, mut b, config)
+    }
+
+    // 4. Simplification for `??` (coalesce)
+    if op is .Coalesce {
+        return opt_coalesce(move cids, mut b)
+    }
+
+    // 5. Strength reduction for `!` and `!!`
+    if op is .Not | .BoolCast {
+        return opt_truth(op, move cids, mut b, config)
+    }
+
+    // 6. Partial folding of adjacent string literals in `cat`
+    if op is .Cat && cids.len() >= 2u64 {
+        cids = fold_adjacent_cat_strings(move cids, mut b)
+        if cids.len() == 1u64 {
+            match b.nodes[cids[0u64]] {
+                .Literal { value } => match value {
+                    .Str { .. } => return cids[0u64],
+                    _ => (),
+                },
+                _ => (),
+            }
+        }
+    }
+
+    // 7. Partial folding of leading integer literals in variadic `+` and `*`
+    if (op is .Add | .Mul) && cids.len() >= 3u64 {
+        cids = fold_leading_ints(op, move cids, mut b)
+    }
+
+    // Emit candidate node
+    let span: (u64, u64) = b.push_children(move cids)
+    let cand_id: u64 = b.push_node(.Op { op, arg_start: span.0, arg_len: span.1, single_literal_array })
+
+    // 8. Full constant folding if the entire subtree is completely closed (independent of all data/scopes)
+    if builder_is_closed(b, cand_id, 0u64, 0u64) {
+        match try_fold_builder_node(b, cand_id, config) {
+            .Some(folded_val) => return b.push_node(.Literal { value: move folded_val }),
+            .None => (),
+        }
+    }
+    cand_id
+}
+
+priv fn opt_if(move cids: Vec<u64>, mut b: ArenaBuilder, config: EvalConfig) -> u64 {
+    let n: u64 = cids.len()
+    if n == 0u64 {
+        return b.push_node(.Literal { value: .Null })
+    }
+    if n == 1u64 {
+        return cids[0u64]
+    }
+    let kept: Vec<u64> = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < n {
+        if i + 1u64 == n {
+            // Trailing else clause
+            if kept.is_empty() {
+                return cids[i]
+            }
+            kept.push(cids[i])
+            break
+        }
+        match builder_literal_truthy(b, cids[i], config) {
+            .Some(true) => {
+                if kept.is_empty() {
+                    return cids[i + 1u64]
+                }
+                kept.push(cids[i + 1u64])
+                break
+            },
+            .Some(false) => {
+                i += 2u64
+                continue
+            },
+            .None => {
+                kept.push(cids[i])
+                kept.push(cids[i + 1u64])
+                i += 2u64
+            },
+        }
+    }
+    if kept.is_empty() {
+        return b.push_node(.Literal { value: .Null })
+    }
+    if kept.len() == 1u64 {
+        return kept[0u64]
+    }
+    let span: (u64, u64) = b.push_children(move kept)
+    b.push_node(.Op { op: .If, arg_start: span.0, arg_len: span.1, single_literal_array: false })
+}
+
+priv fn opt_bool_chain(
+    op: OpKind,
+    absorbing: bool,
+    move cids: Vec<u64>,
+    mut b: ArenaBuilder,
+    config: EvalConfig,
+) -> u64 {
+    let n: u64 = cids.len()
+    if n == 0u64 {
+        return b.push_node(.Literal { value: .Null })
+    }
+    let kept: Vec<u64> = Vec.new<u64>()
+    let last: u64 = n - 1u64
+    for i in 0u64..n {
+        let cid: u64 = cids[i]
+        match builder_literal_truthy(b, cid, config) {
+            .Some(tv) if tv == absorbing => {
+                if kept.is_empty() {
+                    return cid
+                }
+                kept.push(cid)
+                break
+            },
+            .Some(_) if i < last => {
+                // Identity element followed by more arguments: strip!
+                continue
+            },
+            _ => kept.push(cid),
+        }
+    }
+    if kept.len() == 1u64 {
+        return kept[0u64]
+    }
+    let span: (u64, u64) = b.push_children(move kept)
+    b.push_node(.Op { op, arg_start: span.0, arg_len: span.1, single_literal_array: false })
+}
+
+priv fn opt_coalesce(move cids: Vec<u64>, mut b: ArenaBuilder) -> u64 {
+    let n: u64 = cids.len()
+    if n == 0u64 {
+        return b.push_node(.Literal { value: .Null })
+    }
+    let kept: Vec<u64> = Vec.new<u64>()
+    let last: u64 = n - 1u64
+    for i in 0u64..n {
+        let cid: u64 = cids[i]
+        match b.nodes[cid] {
+            .Literal { value } => {
+                if value.is_null() {
+                    if i == last && kept.is_empty() {
+                        return cid
+                    }
+                    // Leading/middle null is skipped by coalesce
+                } else {
+                    if kept.is_empty() {
+                        return cid
+                    }
+                    kept.push(cid)
+                    break
+                }
+            },
+            _ => kept.push(cid),
+        }
+    }
+    if kept.is_empty() {
+        return b.push_node(.Literal { value: .Null })
+    }
+    if kept.len() == 1u64 {
+        return kept[0u64]
+    }
+    let span: (u64, u64) = b.push_children(move kept)
+    b.push_node(.Op { op: .Coalesce, arg_start: span.0, arg_len: span.1, single_literal_array: false })
+}
+
+priv fn opt_truth(op: OpKind, move cids: Vec<u64>, mut b: ArenaBuilder, config: EvalConfig) -> u64 {
+    let is_not: bool = op is .Not
+    if cids.is_empty() {
+        return b.push_node(.Literal { value: .Bool { value: is_not } })
+    }
+    if cids.len() == 1u64 {
+        let arg_id: u64 = cids[0u64]
+        match builder_literal_truthy(b, arg_id, config) {
+            .Some(tv) => {
+                return b.push_node(.Literal { value: .Bool { value: if is_not { !tv } else { tv } } })
+            },
+            .None => (),
+        }
+        // Collapse nested `!` / `!!` and eliminate redundant `!!` over boolean-producing operators
+        let inner_info: Option<(OpKind, u64, u64)> = match b.nodes[arg_id] {
+            .Op { op: inner_op, arg_start: is, arg_len: il, .. } => .Some((inner_op, is, il)),
+            _ => .None,
+        }
+        match inner_info {
+            .Some((inner_op, is, il)) => {
+                if (inner_op is .Not | .BoolCast) && il == 1u64 {
+                    let inner_neg: bool = inner_op is .Not
+                    let combined_op: OpKind = if is_not != inner_neg { .Not } else { .BoolCast }
+                    let inner_arg: u64 = b.children[is]
+                    let new_args: Vec<u64> = Vec.with_capacity<u64>(1u64)
+                    new_args.push(inner_arg)
+                    let span: (u64, u64) = b.push_children(move new_args)
+                    return b.push_node(.Op { op: combined_op, arg_start: span.0, arg_len: span.1, single_literal_array: false })
+                }
+                if !is_not && inner_op.always_bool() {
+                    return arg_id
+                }
+            },
+            .None => (),
+        }
+    }
+    let span: (u64, u64) = b.push_children(move cids)
+    b.push_node(.Op { op, arg_start: span.0, arg_len: span.1, single_literal_array: false })
+}
+
+priv fn fold_adjacent_cat_strings(move cids: Vec<u64>, mut b: ArenaBuilder) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(cids.len())
+    let has_run: bool = false
+    let run_str: str = ""
+    for cid in cids {
+        let lit_str_opt: Option<str> = match b.nodes[cid] {
+            .Literal { value } => match value {
+                .Str { value: s } => .Some(s.clone()),
+                _ => .None,
+            },
+            _ => .None,
+        }
+        match lit_str_opt {
+            .Some(s) => {
+                if has_run {
+                    run_str.push(s)
+                } else {
+                    has_run = true
+                    run_str = move s
+                }
+            },
+            .None => {
+                if has_run {
+                    let sid: u64 = b.push_node(.Literal { value: .Str { value: run_str.clone() } })
+                    out.push(sid)
+                    has_run = false
+                    run_str = ""
+                }
+                out.push(cid)
+            },
+        }
+    }
+    if has_run {
+        let sid: u64 = b.push_node(.Literal { value: .Str { value: move run_str } })
+        out.push(sid)
+    }
+    out
+}
+
+priv fn fold_leading_ints(op: OpKind, move cids: Vec<u64>, mut b: ArenaBuilder) -> Vec<u64> {
+    let is_mul: bool = op is .Mul
+    let lead: u64 = 0u64
+    let acc: i64 = if is_mul { 1i64 } else { 0i64 }
+    let n: u64 = cids.len()
+    while lead < n {
+        let iv_opt: Option<i64> = match b.nodes[cids[lead]] {
+            .Literal { value } => value_number_i64(value),
+            _ => .None,
+        }
+        match iv_opt {
+            .Some(iv) => {
+                let next_opt: Option<i64> = if is_mul {
+                    try { .Some(std.i64.checked_mul(acc, iv)?) } catch { std.Overflow { .. } => .None }
+                } else {
+                    try { .Some(std.i64.checked_add(acc, iv)?) } catch { std.Overflow { .. } => .None }
+                }
+                match next_opt {
+                    .Some(nxt) => {
+                        acc = nxt
+                        lead += 1u64
+                    },
+                    .None => break,
+                }
+            },
+            .None => break,
+        }
+    }
+    // Keep at least 2 args if not folding everything, and require at least 2 folded literals
+    if lead < 2u64 || (n - lead + 1u64) < 2u64 {
+        return cids
+    }
+    let out: Vec<u64> = Vec.with_capacity<u64>(1u64 + n - lead)
+    out.push(b.push_node(.Literal { value: std.json.Value.from_i64(acc) }))
+    for i in lead..n {
+        out.push(cids[i])
+    }
+    out
+}
+
+/// Copies only reachable nodes from `src.root` into a dense, compact `CompiledLogic` arena.
+priv fn compact_arena(src: CompiledLogic) -> CompiledLogic {
+    let b: ArenaBuilder = ArenaBuilder.new()
+    let root: u64 = copy_reachable(src, src.root, mut b, 0u64)
+    b.finish(root)
+}
+
+priv fn copy_reachable(src: CompiledLogic, id: u64, mut b: ArenaBuilder, depth: u64) -> u64 {
+    if id >= src.nodes.len() || depth > 256u64 {
+        return b.push_node(.Literal { value: .Null })
+    }
+    match src.nodes[id] {
+        .Literal { value } => b.push_node(.Literal { value: value.clone() }),
+        .ArrayExpr { start, len } => {
+            let cids: Vec<u64> = Vec.with_capacity<u64>(len)
+            for i in 0u64..len {
+                cids.push(copy_reachable(src, src.children[start + i], mut b, depth + 1u64))
+            }
+            let span: (u64, u64) = b.push_children(move cids)
+            b.push_node(.ArrayExpr { start: span.0, len: span.1 })
+        },
+        .ObjectExpr { key_start, child_start, len } => {
+            let ks: Vec<str> = Vec.with_capacity<str>(len)
+            let cids: Vec<u64> = Vec.with_capacity<u64>(len)
+            for i in 0u64..len {
+                ks.push(src.obj_keys[key_start + i].clone())
+                cids.push(copy_reachable(src, src.children[child_start + i], mut b, depth + 1u64))
+            }
+            let new_ks: u64 = b.push_obj_keys(move ks)
+            let span: (u64, u64) = b.push_children(move cids)
+            b.push_node(.ObjectExpr { key_start: new_ks, child_start: span.0, len: span.1 })
+        },
+        .VarLit { seg_start, seg_len, raw_path, default_node, is_val, scope_level, meta } => {
+            let new_def: Option<u64> = match default_node {
+                .Some(d) => .Some(copy_reachable(src, d, mut b, depth + 1u64)),
+                .None => .None,
+            }
+            let segs: Vec<PathSeg> = Vec.with_capacity<PathSeg>(seg_len)
+            for i in 0u64..seg_len {
+                segs.push(src.segments[seg_start + i].clone())
+            }
+            let span: (u64, u64) = b.push_segments(move segs)
+            b.push_node(.VarLit {
+                seg_start: span.0,
+                seg_len: span.1,
+                raw_path: raw_path.clone(),
+                default_node: new_def,
+                is_val,
+                scope_level,
+                meta,
+            })
+        },
+        .Op { op, arg_start, arg_len, single_literal_array } => {
+            let cids: Vec<u64> = Vec.with_capacity<u64>(arg_len)
+            for i in 0u64..arg_len {
+                cids.push(copy_reachable(src, src.children[arg_start + i], mut b, depth + 1u64))
+            }
+            let span: (u64, u64) = b.push_children(move cids)
+            b.push_node(.Op { op, arg_start: span.0, arg_len: span.1, single_literal_array })
+        },
+        .Custom { name, arg_start, arg_len } => {
+            let cids: Vec<u64> = Vec.with_capacity<u64>(arg_len)
+            for i in 0u64..arg_len {
+                cids.push(copy_reachable(src, src.children[arg_start + i], mut b, depth + 1u64))
+            }
+            let span: (u64, u64) = b.push_children(move cids)
+            b.push_node(.Custom { name: name.clone(), arg_start: span.0, arg_len: span.1 })
+        },
+    }
+}

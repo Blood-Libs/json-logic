@@ -1,0 +1,552 @@
+/// JSONLogic compiler: transforms JSON (`str` or `std.json.Value`) into a flat-arena `CompiledLogic`.
+///
+/// Enforces `max_depth = 128` by default, maps all operator names to `OpKind` enum tags once,
+/// pre-parses static `var`/`val` dotted paths and array indices into `PathSeg`s, and detects
+/// `[[level], ...]` scope markers and iterator metadata (`index`/`key`) at compile time.
+namespace json_logic
+
+/// Mutable builder accumulating nodes into a flat `CompiledLogic` arena.
+pub struct ArenaBuilder {
+    pub nodes: Vec<RuleNode>,
+    pub children: Vec<u64>,
+    pub segments: Vec<PathSeg>,
+    pub obj_keys: Vec<str>,
+}
+
+/// Creates an empty `ArenaBuilder`.
+pub fn ArenaBuilder.new() -> ArenaBuilder {
+    ArenaBuilder {
+        nodes: Vec.new<RuleNode>(),
+        children: Vec.new<u64>(),
+        segments: Vec.new<PathSeg>(),
+        obj_keys: Vec.new<str>(),
+    }
+}
+
+/// Appends a `RuleNode` and returns its node ID.
+pub fn ArenaBuilder.push_node(mut b: ArenaBuilder, move node: RuleNode) -> u64 {
+    let id: u64 = b.nodes.len()
+    b.nodes.push(move node)
+    id
+}
+
+/// Appends a slice of child node IDs and returns `(start, len)`.
+pub fn ArenaBuilder.push_children(mut b: ArenaBuilder, move ids: Vec<u64>) -> (u64, u64) {
+    let start: u64 = b.children.len()
+    let len: u64 = ids.len()
+    for cid in move ids {
+        b.children.push(cid)
+    }
+    (start, len)
+}
+
+/// Appends path segments and returns `(seg_start, seg_len)`.
+pub fn ArenaBuilder.push_segments(mut b: ArenaBuilder, move segs: Vec<PathSeg>) -> (u64, u64) {
+    let start: u64 = b.segments.len()
+    let len: u64 = segs.len()
+    for s in move segs {
+        b.segments.push(move s)
+    }
+    (start, len)
+}
+
+/// Appends object template keys and returns `key_start`.
+pub fn ArenaBuilder.push_obj_keys(mut b: ArenaBuilder, move ks: Vec<str>) -> u64 {
+    let start: u64 = b.obj_keys.len()
+    for k in move ks {
+        b.obj_keys.push(move k)
+    }
+    start
+}
+
+/// Finalizes the builder into a `CompiledLogic` with the given `root` node ID.
+pub fn ArenaBuilder.finish(move b: ArenaBuilder, root: u64) -> CompiledLogic {
+    CompiledLogic {
+        nodes: b.nodes,
+        children: b.children,
+        segments: b.segments,
+        obj_keys: b.obj_keys,
+        root,
+    }
+}
+
+/// Creates a `PathSeg` from a raw segment string, pre-parsing non-negative array indices.
+pub fn make_path_seg(key: str) -> PathSeg {
+    match parse_array_index(key) {
+        .Some(idx) => .FieldOrIndex { key: key.clone(), idx },
+        .None => .Field { key: key.clone() },
+    }
+}
+
+/// Splits a dotted JSONLogic `var` path (e.g. `"a.b.0"`) into `PathSeg`s.
+/// An empty string `""` produces zero segments (referring to the whole current scope).
+pub fn split_dotted_path(path: str) -> Vec<PathSeg> {
+    let out: Vec<PathSeg> = Vec.new<PathSeg>()
+    if path.len() == 0u64 {
+        return out
+    }
+    let parts: Vec<str> = path.split(".")
+    for p in move parts {
+        out.push(make_path_seg(p))
+    }
+    out
+}
+
+/// Compiles a JSONLogic rule from an RFC 8259 JSON string using default options (`max_depth = 128`).
+pub fn compile_str(rule_json: str) -> CompiledLogic fails { LogicError } {
+    compile_str_with_options(rule_json, CompileOptions.default())?
+}
+
+/// Compiles a JSONLogic rule from an RFC 8259 JSON string with custom `CompileOptions`.
+pub fn compile_str_with_options(rule_json: str, options: CompileOptions) -> CompiledLogic fails { LogicError } {
+    let val: std.json.Value = try {
+        std.json.Value.parse(rule_json)?
+    } catch {
+        std.json.Bad { at, expected, .. } => {
+            fail LogicError.InvalidJson { at, message: "expected ${expected}" }
+        },
+    }
+    compile_value_with_options(val, options)?
+}
+
+/// Compiles a JSONLogic rule from a parsed `std.json.Value` using default options (`max_depth = 128`).
+pub fn compile_value(val: std.json.Value) -> CompiledLogic fails { LogicError } {
+    compile_value_with_options(val, CompileOptions.default())?
+}
+
+/// Compiles a JSONLogic rule from a parsed `std.json.Value` with custom `CompileOptions`.
+pub fn compile_value_with_options(val: std.json.Value, options: CompileOptions) -> CompiledLogic fails { LogicError } {
+    let b: ArenaBuilder = ArenaBuilder.new()
+    let root: u64 = compile_node(mut b, val, 0u64, options)?
+    b.finish(root)
+}
+
+priv fn compile_node(
+    mut b: ArenaBuilder,
+    val: std.json.Value,
+    depth: u64,
+    options: CompileOptions,
+) -> u64 fails { LogicError } {
+    if depth > options.max_depth {
+        fail LogicError.MaxDepthExceeded { limit: options.max_depth }
+    }
+    match val {
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => {
+            b.push_node(.Literal { value: val.clone() })
+        },
+        .List { items } => {
+            let n: u64 = items.len()
+            if n == 0u64 {
+                return b.push_node(.Literal { value: val.clone() })
+            }
+            let child_ids: Vec<u64> = Vec.with_capacity<u64>(n)
+            let all_lit: bool = true
+            for i in 0u64..n {
+                let cid: u64 = compile_node(mut b, items.get(i), depth + 1u64, options)?
+                if !(b.nodes[cid] is .Literal { .. }) {
+                    all_lit = false
+                }
+                child_ids.push(cid)
+            }
+            if all_lit {
+                b.push_node(.Literal { value: val.clone() })
+            } else {
+                let span: (u64, u64) = b.push_children(move child_ids)
+                b.push_node(.ArrayExpr { start: span.0, len: span.1 })
+            }
+        },
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            if n == 0u64 {
+                return b.push_node(.Literal { value: val.clone() })
+            }
+            if n == 1u64 {
+                let op_str: str = keys.get(0u64).clone()
+                let arg_val: std.json.Value = values.get(0u64).clone()
+                match op_from_name(op_str) {
+                    .Some(op) => compile_builtin_op(mut b, op, arg_val, depth, options)?,
+                    .None => {
+                        if options.preserve_structure {
+                            compile_structured_object(mut b, val, depth, options)?
+                        } else {
+                            compile_custom_op(mut b, move op_str, arg_val, depth, options)?
+                        }
+                    },
+                }
+            } else if options.preserve_structure {
+                compile_structured_object(mut b, val, depth, options)?
+            } else {
+                let first_k: str = keys.get(0u64).clone()
+                fail LogicError.UnknownOperator { name: first_k }
+            }
+        },
+    }
+}
+
+priv fn compile_structured_object(
+    mut b: ArenaBuilder,
+    val: std.json.Value,
+    depth: u64,
+    options: CompileOptions,
+) -> u64 fails { LogicError } {
+    match val {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let ks: Vec<str> = Vec.with_capacity<str>(n)
+            let cids: Vec<u64> = Vec.with_capacity<u64>(n)
+            let all_lit: bool = true
+            for i in 0u64..n {
+                ks.push(keys.get(i).clone())
+                let cid: u64 = compile_node(mut b, values.get(i), depth + 1u64, options)?
+                if !(b.nodes[cid] is .Literal { .. }) {
+                    all_lit = false
+                }
+                cids.push(cid)
+            }
+            if all_lit {
+                b.push_node(.Literal { value: val.clone() })
+            } else {
+                let key_start: u64 = b.push_obj_keys(move ks)
+                let span: (u64, u64) = b.push_children(move cids)
+                b.push_node(.ObjectExpr { key_start, child_start: span.0, len: span.1 })
+            }
+        },
+        _ => b.push_node(.Literal { value: val.clone() }),
+    }
+}
+
+priv fn compile_custom_op(
+    mut b: ArenaBuilder,
+    move name: str,
+    arg_val: std.json.Value,
+    depth: u64,
+    options: CompileOptions,
+) -> u64 fails { LogicError } {
+    let cids: Vec<u64> = compile_arg_list(mut b, arg_val, depth + 1u64, options)?
+    let span: (u64, u64) = b.push_children(move cids)
+    b.push_node(.Custom { name, arg_start: span.0, arg_len: span.1 })
+}
+
+/// Compiles the argument payload of an operator: arrays unpack into positional arguments,
+/// while a non-array value becomes a single positional argument.
+priv fn compile_arg_list(
+    mut b: ArenaBuilder,
+    arg_val: std.json.Value,
+    depth: u64,
+    options: CompileOptions,
+) -> Vec<u64> fails { LogicError } {
+    match arg_val {
+        .List { items } => {
+            let n: u64 = items.len()
+            let out: Vec<u64> = Vec.with_capacity<u64>(n)
+            for i in 0u64..n {
+                out.push(compile_node(mut b, items.get(i), depth, options)?)
+            }
+            out
+        },
+        _ => {
+            let out: Vec<u64> = Vec.with_capacity<u64>(1u64)
+            out.push(compile_node(mut b, arg_val, depth, options)?)
+            out
+        },
+    }
+}
+
+priv fn compile_builtin_op(
+    mut b: ArenaBuilder,
+    op: OpKind,
+    arg_val: std.json.Value,
+    depth: u64,
+    options: CompileOptions,
+) -> u64 fails { LogicError } {
+    // Special fast compilation for static `var` and `val` paths
+    if op is .Var {
+        match try_compile_static_var(mut b, arg_val, depth, options)? {
+            .Some(id) => return id,
+            .None => (),
+        }
+    }
+    if op is .Val {
+        match try_compile_static_val(mut b, arg_val) {
+            .Some(id) => return id,
+            .None => (),
+        }
+    }
+
+    // Track whether a single argument was written directly as a literal JSON array:
+    // e.g. `{"+": [[1, 2]]}` (single_literal_array = true) vs `{"+": [{"merge": [[1], [2]]}]}` (false).
+    let single_literal_array: bool = match arg_val {
+        .List { items } => {
+            if items.len() == 1u64 {
+                items.get(0u64).is_array()
+            } else {
+                false
+            }
+        },
+        _ => false,
+    }
+
+    // Also note: `{"==": 1}` or `{"<": 1}` has a non-array direct argument (len 1).
+    let cids: Vec<u64> = compile_arg_list(mut b, arg_val, depth + 1u64, options)?
+    let span: (u64, u64) = b.push_children(move cids)
+    b.push_node(.Op { op, arg_start: span.0, arg_len: span.1, single_literal_array })
+}
+
+/// Compiles static-path `var` expressions (`"a.b"`, `""`, `null`, `[]`, `1`, `["a.b", default]`)
+/// into `RuleNode.VarLit` with pre-split `PathSeg`s. Dynamic paths fall back to `OpKind.Var`.
+priv fn try_compile_static_var(
+    mut b: ArenaBuilder,
+    arg_val: std.json.Value,
+    depth: u64,
+    options: CompileOptions,
+) -> Option<u64> fails { LogicError } {
+    match arg_val {
+        .Null => {
+            return .Some(b.push_node(.VarLit {
+                seg_start: 0u64,
+                seg_len: 0u64,
+                raw_path: "",
+                default_node: .None,
+                is_val: false,
+                scope_level: 0u64,
+                meta: .None,
+            }))
+        },
+        .Str { value } => {
+            let segs: Vec<PathSeg> = split_dotted_path(value)
+            let span: (u64, u64) = b.push_segments(move segs)
+            return .Some(b.push_node(.VarLit {
+                seg_start: span.0,
+                seg_len: span.1,
+                raw_path: value.clone(),
+                default_node: .None,
+                is_val: false,
+                scope_level: 0u64,
+                meta: .None,
+            }))
+        },
+        .Number { value } => {
+            let segs: Vec<PathSeg> = split_dotted_path(value.text)
+            let span: (u64, u64) = b.push_segments(move segs)
+            return .Some(b.push_node(.VarLit {
+                seg_start: span.0,
+                seg_len: span.1,
+                raw_path: value.text.clone(),
+                default_node: .None,
+                is_val: false,
+                scope_level: 0u64,
+                meta: .None,
+            }))
+        },
+        .List { items } => {
+            let n: u64 = items.len()
+            if n == 0u64 {
+                return .Some(b.push_node(.VarLit {
+                    seg_start: 0u64,
+                    seg_len: 0u64,
+                    raw_path: "",
+                    default_node: .None,
+                    is_val: false,
+                    scope_level: 0u64,
+                    meta: .None,
+                }))
+            }
+            let first: std.json.Value = items.get(0u64)
+            let default_node: Option<u64> = if n >= 2u64 {
+                .Some(compile_node(mut b, items.get(1u64), depth + 1u64, options)?)
+            } else {
+                .None
+            }
+            match first {
+                .Null => {
+                    return .Some(b.push_node(.VarLit {
+                        seg_start: 0u64,
+                        seg_len: 0u64,
+                        raw_path: "",
+                        default_node,
+                        is_val: false,
+                        scope_level: 0u64,
+                        meta: .None,
+                    }))
+                },
+                .Str { value } => {
+                    let segs: Vec<PathSeg> = split_dotted_path(value)
+                    let span: (u64, u64) = b.push_segments(move segs)
+                    return .Some(b.push_node(.VarLit {
+                        seg_start: span.0,
+                        seg_len: span.1,
+                        raw_path: value.clone(),
+                        default_node,
+                        is_val: false,
+                        scope_level: 0u64,
+                        meta: .None,
+                    }))
+                },
+                .Number { value } => {
+                    let segs: Vec<PathSeg> = split_dotted_path(value.text)
+                    let span: (u64, u64) = b.push_segments(move segs)
+                    return .Some(b.push_node(.VarLit {
+                        seg_start: span.0,
+                        seg_len: span.1,
+                        raw_path: value.text.clone(),
+                        default_node,
+                        is_val: false,
+                        scope_level: 0u64,
+                        meta: .None,
+                    }))
+                },
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Checks if `v` is a literal `[level]` scope marker (`[0]`, `[1]`, `[2]`, ...) for `val`.
+priv fn extract_level_marker(v: std.json.Value) -> Option<u64> {
+    match v {
+        .List { items } => {
+            if items.len() == 1u64 {
+                match value_number_i64(items.get(0u64)) {
+                    .Some(lv) if lv >= 0i64 => .Some(lv.to_u64()),
+                    _ => .None,
+                }
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Compiles static `val` expressions (`"key"`, `""`, `[]`, `["a", "b"]`, `["arr", 1]`, `[[level], ...]`)
+/// into `RuleNode.VarLit`. Dynamic expressions fall back to `OpKind.Val`.
+priv fn try_compile_static_val(
+    mut b: ArenaBuilder,
+    arg_val: std.json.Value,
+) -> Option<u64> {
+    match arg_val {
+        .Null => {
+            return .Some(b.push_node(.VarLit {
+                seg_start: 0u64,
+                seg_len: 0u64,
+                raw_path: "",
+                default_node: .None,
+                is_val: true,
+                scope_level: 0u64,
+                meta: .None,
+            }))
+        },
+        .Str { value } => {
+            // Literal `val` does NOT split on dots: `{"val": "."}` reads key `"."`, `{"val": ""}` reads key `""`!
+            let segs: Vec<PathSeg> = Vec.with_capacity<PathSeg>(1u64)
+            segs.push(make_path_seg(value))
+            let span: (u64, u64) = b.push_segments(move segs)
+            return .Some(b.push_node(.VarLit {
+                seg_start: span.0,
+                seg_len: span.1,
+                raw_path: value.clone(),
+                default_node: .None,
+                is_val: true,
+                scope_level: 0u64,
+                meta: .None,
+            }))
+        },
+        .Number { value } => {
+            let segs: Vec<PathSeg> = Vec.with_capacity<PathSeg>(1u64)
+            segs.push(make_path_seg(value.text))
+            let span: (u64, u64) = b.push_segments(move segs)
+            return .Some(b.push_node(.VarLit {
+                seg_start: span.0,
+                seg_len: span.1,
+                raw_path: value.text.clone(),
+                default_node: .None,
+                is_val: true,
+                scope_level: 0u64,
+                meta: .None,
+            }))
+        },
+        .List { items } => {
+            let n: u64 = items.len()
+            if n == 0u64 {
+                return .Some(b.push_node(.VarLit {
+                    seg_start: 0u64,
+                    seg_len: 0u64,
+                    raw_path: "",
+                    default_node: .None,
+                    is_val: true,
+                    scope_level: 0u64,
+                    meta: .None,
+                }))
+            }
+            let start_idx: u64 = 0u64
+            let scope_level: u64 = 0u64
+            match extract_level_marker(items.get(0u64)) {
+                .Some(lv) => {
+                    scope_level = lv
+                    start_idx = 1u64
+                },
+                .None => (),
+            }
+            // Check for metadata access: `[[odd_level], "index" | "key"]` with exactly 2 elements
+            if start_idx == 1u64 && n == 2u64 && (scope_level % 2u64) == 1u64 {
+                match items.get(1u64) {
+                    .Str { value: key_s } => {
+                        if key_s == "index" {
+                            return .Some(b.push_node(.VarLit {
+                                seg_start: 0u64,
+                                seg_len: 0u64,
+                                raw_path: "index",
+                                default_node: .None,
+                                is_val: true,
+                                scope_level,
+                                meta: .Index,
+                            }))
+                        }
+                        if key_s == "key" {
+                            return .Some(b.push_node(.VarLit {
+                                seg_start: 0u64,
+                                seg_len: 0u64,
+                                raw_path: "key",
+                                default_node: .None,
+                                is_val: true,
+                                scope_level,
+                                meta: .Key,
+                            }))
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            let segs: Vec<PathSeg> = Vec.with_capacity<PathSeg>(n - start_idx)
+            let raw_buf: str = ""
+            for i in start_idx..n {
+                let elem: std.json.Value = items.get(i)
+                match elem {
+                    .Str { value: s } => {
+                        if segs.len() > 0u64 { raw_buf.push(".") }
+                        raw_buf.push(s)
+                        segs.push(make_path_seg(s))
+                    },
+                    .Number { value: num } => {
+                        if segs.len() > 0u64 { raw_buf.push(".") }
+                        raw_buf.push(num.text)
+                        segs.push(make_path_seg(num.text))
+                    },
+                    _ => return .None,
+                }
+            }
+            let span: (u64, u64) = b.push_segments(move segs)
+            return .Some(b.push_node(.VarLit {
+                seg_start: span.0,
+                seg_len: span.1,
+                raw_path: raw_buf,
+                default_node: .None,
+                is_val: true,
+                scope_level,
+                meta: .None,
+            }))
+        },
+        _ => .None,
+    }
+}

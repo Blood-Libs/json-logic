@@ -1,0 +1,185 @@
+/// Error types, resource budgets (`EvalLimits`), and configuration options for `json_logic`.
+namespace json_logic
+
+/// Default maximum nesting depth for compilation and evaluation.
+pub const DEFAULT_MAX_DEPTH: u64 = 128u64
+
+/// Default maximum evaluation steps per call.
+pub const DEFAULT_MAX_STEPS: u64 = 10000u64
+
+/// Default maximum output items produced by array operators (`map`, `filter`, `merge`)
+/// or maximum byte length produced by string concatenation (`cat`).
+pub const DEFAULT_MAX_OUTPUT_ITEMS: u64 = 10000u64
+
+/// Errors returned while parsing, compiling, optimizing, or evaluating JSONLogic rules.
+@derive(Eq, Show)
+pub enum LogicError {
+    /// Input JSON rule or data failed strict RFC 8259 parsing.
+    InvalidJson { pub at: u64, pub message: str },
+    /// Rule or evaluation exceeded the configured nesting depth limit.
+    MaxDepthExceeded { pub limit: u64 },
+    /// Evaluation exceeded `EvalLimits.max_steps`.
+    MaxStepsExceeded { pub limit: u64 },
+    /// Output array or string exceeded `EvalLimits.max_output_items`.
+    MaxOutputExceeded { pub limit: u64 },
+    /// Encountered an unregistered operator name or multi-key rule object in strict mode.
+    UnknownOperator { pub name: str },
+    /// Operator received an invalid number or shape of arguments.
+    InvalidArguments { pub op: str, pub message: str },
+    /// Operand could not be coerced to a finite number (`NaN`).
+    NaN { pub op: str },
+    /// Division or modulo by zero.
+    DivisionByZero { pub op: str },
+    /// Missing variable under `MissingVarMode.Error`.
+    VariableNotFound { pub path: str },
+    /// Invalid scope level in `val` level addressing (`[[level], ...]`).
+    InvalidContextLevel { pub level: i64 },
+    /// Custom operator reported an application-defined error.
+    CustomError { pub op: str, pub message: str },
+}
+
+/// Formats a `LogicError` into a human-readable single-line diagnostic.
+pub fn LogicError.format(e: LogicError) -> str {
+    match e {
+        .InvalidJson { at, message } => "invalid JSON at byte ${at}: ${message}",
+        .MaxDepthExceeded { limit } => "maximum nesting depth (${limit}) exceeded",
+        .MaxStepsExceeded { limit } => "maximum evaluation steps (${limit}) exceeded",
+        .MaxOutputExceeded { limit } => "maximum output limit (${limit}) exceeded",
+        .UnknownOperator { name } => "unknown operator `${name}`",
+        .InvalidArguments { op, message } => "invalid arguments for `${op}`: ${message}",
+        .NaN { op } => "non-numeric operand (NaN) in `${op}`",
+        .DivisionByZero { op } => "division by zero in `${op}`",
+        .VariableNotFound { path } => "variable not found: `${path}`",
+        .InvalidContextLevel { level } => "invalid context scope level: ${level}",
+        .CustomError { op, message } => "custom operator `${op}` failed: ${message}",
+    }
+}
+
+/// Anti-DoS resource limits enforced during JSONLogic evaluation and tracing.
+@derive(Copy, Eq, Show)
+pub struct EvalLimits {
+    /// Maximum number of evaluation steps (nodes dispatched + collection items scanned).
+    pub max_steps: u64 = DEFAULT_MAX_STEPS,
+    /// Maximum recursion depth during rule evaluation and structural comparison.
+    pub max_depth: u64 = DEFAULT_MAX_DEPTH,
+    /// Maximum number of items materialized in an output array (`map`/`filter`/`merge`)
+    /// or byte multiplier cap for string growth (`cat`).
+    pub max_output_items: u64 = DEFAULT_MAX_OUTPUT_ITEMS,
+}
+
+/// Returns the default anti-DoS `EvalLimits` (`max_steps: 10000`, `max_depth: 128`, `max_output_items: 10000`).
+pub fn EvalLimits.default() -> EvalLimits {
+    EvalLimits {
+        max_steps: DEFAULT_MAX_STEPS,
+        max_depth: DEFAULT_MAX_DEPTH,
+        max_output_items: DEFAULT_MAX_OUTPUT_ITEMS,
+    }
+}
+
+/// Truthiness rules used by `if`, `?:`, `and`, `or`, `!`, `!!`, `filter`, `all`, `some`, and `none`.
+@derive(Copy, Eq, Show)
+pub enum TruthinessMode {
+    /// Standard JSONLogic / `datalogic-rs` truthiness:
+    /// `null`, `false`, `0`, `-0.0`, `""`, `[]`, and `{}` are falsy; everything else is truthy.
+    Standard,
+    /// Classic JavaScript object truthiness where `{}` is truthy (`[]`, `""`, `0`, `false`, `null` remain falsy).
+    JsObjectTruthy,
+    /// Strict boolean truthiness: only `false` and `null` are falsy; everything else is truthy.
+    StrictBoolean,
+}
+
+/// Policy when arithmetic operators (`+`, `-`, `*`, `/`, `%`) encounter a non-numeric operand.
+@derive(Copy, Eq, Show)
+pub enum NanHandling {
+    /// Fail with `LogicError.NaN` (default, matching `datalogic-rs`).
+    ThrowError,
+    /// Ignore non-numeric operands during variadic folds (`+` / `*`).
+    IgnoreValue,
+    /// Coerce non-numeric operands to `0`.
+    CoerceToZero,
+    /// Short-circuit and return `null`.
+    ReturnNull,
+}
+
+/// Policy when `/` or `%` encounters a zero divisor on float operands.
+@derive(Copy, Eq, Show)
+pub enum DivisionByZeroMode {
+    /// Fail with `LogicError.DivisionByZero` (default).
+    ThrowError,
+    /// Return `null`.
+    ReturnNull,
+    /// Return `±std.f64.MAX` (or `0.0` for `0.0 / 0.0`) on float division by zero.
+    ReturnSaturated,
+}
+
+/// Policy when `var` / `val` misses a path without a default value.
+@derive(Copy, Eq, Show)
+pub enum MissingVarMode {
+    /// Return `null` (standard JSONLogic default).
+    ReturnNull,
+    /// Fail with `LogicError.VariableNotFound`.
+    Error,
+}
+
+/// Evaluation semantics configuration.
+@derive(Copy, Eq, Show)
+pub struct EvalConfig {
+    /// Truthiness rule for conditions and quantifiers.
+    pub truthiness: TruthinessMode = .Standard,
+    /// NaN handling in arithmetic operators.
+    pub nan_handling: NanHandling = .ThrowError,
+    /// Division-by-zero handling for `/` and `%`.
+    pub div_by_zero: DivisionByZeroMode = .ThrowError,
+    /// Whether loose equality (`==` / `!=`) fails with `LogicError.NaN` on incompatible types
+    /// (such as `1 == "abc"` or `[] == [1]`). Default `false` matches classic JS/JSONLogic (`false`).
+    pub loose_equality_errors: bool = false,
+    /// Whether ordered comparisons (`<`, `<=`, `>`, `>=`) fail on collections or unparseable
+    /// number-vs-string pairs (`true` matches `datalogic-rs`, `false` returns `false`).
+    pub ordered_comparison_errors: bool = true,
+    /// Missing variable resolution policy.
+    pub missing_var: MissingVarMode = .ReturnNull,
+}
+
+/// Returns the default `EvalConfig` (standard JSONLogic semantics).
+pub fn EvalConfig.default() -> EvalConfig {
+    EvalConfig {
+        truthiness: .Standard,
+        nan_handling: .ThrowError,
+        div_by_zero: .ThrowError,
+        loose_equality_errors: false,
+        ordered_comparison_errors: true,
+        missing_var: .ReturnNull,
+    }
+}
+
+/// Returns an `EvalConfig` matching `datalogic-rs` v5 strict defaults (`loose_equality_errors: true`).
+pub fn EvalConfig.datalogic_strict() -> EvalConfig {
+    EvalConfig {
+        truthiness: .Standard,
+        nan_handling: .ThrowError,
+        div_by_zero: .ThrowError,
+        loose_equality_errors: true,
+        ordered_comparison_errors: true,
+        missing_var: .ReturnNull,
+    }
+}
+
+/// Options governing rule compilation.
+@derive(Copy, Eq, Show)
+pub struct CompileOptions {
+    /// Maximum AST nesting depth accepted during compilation (default `128`).
+    pub max_depth: u64 = DEFAULT_MAX_DEPTH,
+    /// When `true`, multi-key objects and unknown-key objects compile into structured object
+    /// templates whose values are evaluated as sub-rules (matching `datalogic-rs` templating mode).
+    /// When `false` (default), single unknown keys compile as `Custom` operator calls and
+    /// multi-key objects are rejected with `LogicError.UnknownOperator`.
+    pub preserve_structure: bool = false,
+}
+
+/// Returns the default `CompileOptions` (`max_depth: 128`, `preserve_structure: false`).
+pub fn CompileOptions.default() -> CompileOptions {
+    CompileOptions {
+        max_depth: DEFAULT_MAX_DEPTH,
+        preserve_structure: false,
+    }
+}

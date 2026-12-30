@@ -1,0 +1,321 @@
+/// Property and fuzz tests using `std.Tape`:
+/// 1. Optimizer semantic equivalence (`eval(rule, data) == eval(optimize(rule), data)`) on
+///    randomly generated JSONLogic expression trees and random JSON data documents.
+/// 2. Trace equivalence (`evaluate_with_trace_result(rule, data).0 == eval(rule, data)` and
+///    `trace_to_json` emits valid RFC 8259 JSON).
+/// 3. Arbitrary JSON value & raw byte fuzzing across `compile_str`, `compile_value`,
+///    `extract_variables`, `optimize`, `eval_with_limits`, and `evaluate_with_trace_result`
+///    without ever trapping.
+namespace json_logic
+
+priv fn make_op_json(op_name: str, move args: Vec<std.json.Value>) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push(op_name, value_list_from_vec(move args))
+    ob.finish()
+}
+
+priv fn draw_scalar(mut t: std.Tape) -> std.json.Value {
+    let kind: u64 = t.pick(8u64)
+    if kind == 0u64 {
+        .Null
+    } else if kind == 1u64 {
+        .Bool { value: t.pick(2u64) == 1u64 }
+    } else if kind <= 3u64 {
+        let n: i64 = t.pick(21u64).to_i64() - 10i64
+        std.json.Value.from_i64(n)
+    } else if kind == 4u64 {
+        let half: f64 = (t.pick(11u64).to_i64() - 5i64).to_f64() * 0.5f64
+        value_from_f64_clean(half)
+    } else {
+        let s_idx: u64 = t.pick(7u64)
+        let s: str = match s_idx {
+            0u64 => "",
+            1u64 => "0",
+            2u64 => "1",
+            3u64 => "abc",
+            4u64 => "true",
+            5u64 => "jsonlogic",
+            _ => "2.5",
+        }
+        .Str { value: s }
+    }
+}
+
+priv fn draw_var_name(mut t: std.Tape) -> str {
+    match t.pick(6u64) {
+        0u64 => "a",
+        1u64 => "b",
+        2u64 => "c",
+        3u64 => "nested.x",
+        4u64 => "arr",
+        _ => "missing_key",
+    }
+}
+
+priv fn draw_data_doc(mut t: std.Tape) -> std.json.Value {
+    let ob: std.json.ObjectBuilder = std.json.object()
+    ob.push("a", draw_scalar(mut t))
+    ob.push("b", draw_scalar(mut t))
+    ob.push("c", draw_scalar(mut t))
+    let nested: std.json.ObjectBuilder = std.json.object()
+    nested.push("x", draw_scalar(mut t))
+    ob.push("nested", nested.finish())
+    let arr_len: u64 = t.pick(5u64)
+    let arr: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(arr_len)
+    for _ in 0u64..arr_len {
+        arr.push(std.json.Value.from_i64(t.pick(9u64).to_i64() - 3i64))
+    }
+    ob.push("arr", value_list_from_vec(move arr))
+    ob.finish()
+}
+
+priv fn draw_logic_expr(mut t: std.Tape, depth: u64) -> std.json.Value {
+    if depth == 0u64 {
+        let leaf: u64 = t.pick(4u64)
+        if leaf == 0u64 {
+            let ob: std.json.ObjectBuilder = std.json.object()
+            ob.push("var", .Str { value: draw_var_name(mut t) })
+            return ob.finish()
+        } else if leaf == 1u64 {
+            let args: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(2u64)
+            args.push(.Str { value: draw_var_name(mut t) })
+            args.push(draw_scalar(mut t))
+            return make_op_json("var", move args)
+        } else {
+            return draw_scalar(mut t)
+        }
+    }
+    let choice: u64 = t.pick(22u64)
+    if choice == 0u64 {
+        draw_scalar(mut t)
+    } else if choice == 1u64 {
+        let ob: std.json.ObjectBuilder = std.json.object()
+        ob.push("var", .Str { value: draw_var_name(mut t) })
+        ob.finish()
+    } else if choice == 2u64 {
+        let args: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(1u64)
+        args.push(draw_logic_expr(mut t, depth - 1u64))
+        make_op_json("!", move args)
+    } else if choice == 3u64 {
+        let args: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(1u64)
+        args.push(draw_logic_expr(mut t, depth - 1u64))
+        make_op_json("!!", move args)
+    } else if choice == 4u64 || choice == 5u64 {
+        let op: str = if choice == 4u64 { "and" } else { "or" }
+        let n: u64 = 1u64 + t.pick(4u64)
+        let args: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(n)
+        for _ in 0u64..n {
+            args.push(draw_logic_expr(mut t, depth - 1u64))
+        }
+        make_op_json(op, move args)
+    } else if choice == 6u64 {
+        let n: u64 = 2u64 + t.pick(4u64)
+        let args: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(n)
+        for _ in 0u64..n {
+            args.push(draw_logic_expr(mut t, depth - 1u64))
+        }
+        make_op_json("if", move args)
+    } else if choice == 7u64 || choice == 8u64 || choice == 9u64 || choice == 10u64 {
+        let op: str = match choice {
+            7u64 => "==",
+            8u64 => "===",
+            9u64 => "!=",
+            _ => "!==",
+        }
+        let args: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(2u64)
+        args.push(draw_logic_expr(mut t, depth - 1u64))
+        args.push(draw_logic_expr(mut t, depth - 1u64))
+        make_op_json(op, move args)
+    } else if choice == 11u64 || choice == 12u64 {
+        let op: str = if choice == 11u64 { "<" } else { "<=" }
+        let n: u64 = 2u64 + t.pick(2u64)
+        let args: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(n)
+        for _ in 0u64..n {
+            args.push(draw_logic_expr(mut t, depth - 1u64))
+        }
+        make_op_json(op, move args)
+    } else if choice == 13u64 || choice == 14u64 || choice == 15u64 {
+        let op: str = match choice {
+            13u64 => "+",
+            14u64 => "-",
+            _ => "*",
+        }
+        let n: u64 = 1u64 + t.pick(4u64)
+        let args: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(n)
+        for _ in 0u64..n {
+            args.push(draw_logic_expr(mut t, depth - 1u64))
+        }
+        make_op_json(op, move args)
+    } else if choice == 16u64 {
+        let n: u64 = 1u64 + t.pick(4u64)
+        let args: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(n)
+        for _ in 0u64..n {
+            args.push(draw_logic_expr(mut t, depth - 1u64))
+        }
+        make_op_json("cat", move args)
+    } else if choice == 17u64 {
+        let args: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(3u64)
+        args.push(draw_logic_expr(mut t, depth - 1u64))
+        args.push(std.json.Value.from_i64(t.pick(9u64).to_i64() - 4i64))
+        args.push(std.json.Value.from_i64(t.pick(9u64).to_i64() - 4i64))
+        make_op_json("substr", move args)
+    } else if choice == 18u64 {
+        let args: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(2u64)
+        let src_ob: std.json.ObjectBuilder = std.json.object()
+        src_ob.push("var", .Str { value: "arr" })
+        args.push(src_ob.finish())
+        let body_args: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(2u64)
+        let item_ob: std.json.ObjectBuilder = std.json.object()
+        item_ob.push("var", .Str { value: "" })
+        body_args.push(item_ob.finish())
+        body_args.push(std.json.Value.from_i64(t.pick(5u64).to_i64() - 2i64))
+        args.push(make_op_json("+", move body_args))
+        make_op_json("map", move args)
+    } else if choice == 19u64 {
+        let op: str = match t.pick(3u64) {
+            0u64 => "all",
+            1u64 => "some",
+            _ => "none",
+        }
+        let args: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(2u64)
+        let src_ob: std.json.ObjectBuilder = std.json.object()
+        src_ob.push("var", .Str { value: "arr" })
+        args.push(src_ob.finish())
+        let pred_args: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(2u64)
+        let item_ob: std.json.ObjectBuilder = std.json.object()
+        item_ob.push("var", .Str { value: "" })
+        pred_args.push(item_ob.finish())
+        pred_args.push(std.json.Value.from_i64(t.pick(5u64).to_i64() - 2i64))
+        args.push(make_op_json(">=", move pred_args))
+        make_op_json(op, move args)
+    } else if choice == 20u64 {
+        let args: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(2u64)
+        args.push(.Str { value: draw_var_name(mut t) })
+        args.push(.Str { value: draw_var_name(mut t) })
+        make_op_json("missing", move args)
+    } else {
+        let args: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(2u64)
+        args.push(draw_logic_expr(mut t, depth - 1u64))
+        args.push(draw_logic_expr(mut t, depth - 1u64))
+        make_op_json("??", move args)
+    }
+}
+
+priv fn draw_arbitrary_json(mut t: std.Tape, depth: u64) -> std.json.Value {
+    if depth == 0u64 {
+        return draw_scalar(mut t)
+    }
+    let kind: u64 = t.pick(6u64)
+    if kind <= 2u64 {
+        draw_scalar(mut t)
+    } else if kind == 3u64 {
+        let n: u64 = t.pick(4u64)
+        let items: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(n)
+        for _ in 0u64..n {
+            items.push(draw_arbitrary_json(mut t, depth - 1u64))
+        }
+        value_list_from_vec(move items)
+    } else {
+        let n: u64 = t.pick(3u64)
+        let ob: std.json.ObjectBuilder = std.json.object()
+        for _ in 0u64..n {
+            let key: str = match t.pick(12u64) {
+                0u64 => "var",
+                1u64 => "val",
+                2u64 => "if",
+                3u64 => "+",
+                4u64 => "/",
+                5u64 => "==",
+                6u64 => "map",
+                7u64 => "reduce",
+                8u64 => "missing",
+                9u64 => "substr",
+                10u64 => "log",
+                _ => "unknown_k",
+            }
+            ob.push(key, draw_arbitrary_json(mut t, depth - 1u64))
+        }
+        ob.finish()
+    }
+}
+
+test "property: optimizer preserves exact semantics and trace matches eval" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let limits: EvalLimits = EvalLimits { max_steps: 2000u64, max_depth: 64u64, max_output_items: 500u64 }
+    for _ in 0u64..20u64 {
+        let rule_val: std.json.Value = draw_logic_expr(mut t, 3u64)
+        let data_val: std.json.Value = draw_data_doc(mut t)
+
+        let compiled: CompiledLogic = compile_value(rule_val)?
+        let optimized: CompiledLogic = optimize(compiled)
+        assert optimized.node_count() <= compiled.node_count()
+
+        let raw_res: Result<std.json.Value, LogicError> = try compiled.eval_with_limits(data_val, limits)
+        let opt_res: Result<std.json.Value, LogicError> = try optimized.eval_with_limits(data_val, limits)
+
+        match (raw_res, opt_res) {
+            (.Ok(rv), .Ok(ov)) => assert json_equal(rv, ov),
+            (.Err(_), .Err(_)) => (),
+            _ => assert false,
+        }
+
+        // Trace equivalence and JSON serialization validity
+        let eng: Engine = Engine.with_config(EvalConfig.default(), limits)
+        let (tr_res, tr): (Result<std.json.Value, LogicError>, TraceNode) = eng.evaluate_with_trace_result(compiled, data_val)
+        match (raw_res, tr_res) {
+            (.Ok(rv), .Ok(tv)) => assert json_equal(rv, tv),
+            (.Err(_), .Err(_)) => assert tr.error.is_some(),
+            _ => assert false,
+        }
+        let tr_json: str = trace_to_json(tr)
+        let reparsed: std.json.Value = std.json.Value.parse(tr_json)?
+        assert reparsed.is_object()
+    }
+}
+
+test "fuzz: arbitrary JSON trees never trap in compile, optimize, extract_variables, eval, or trace" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let limits: EvalLimits = EvalLimits { max_steps: 500u64, max_depth: 32u64, max_output_items: 128u64 }
+    let eng: Engine = Engine.with_config(EvalConfig.default(), limits)
+    let visited: u64 = 0u64
+    for _ in 0u64..25u64 {
+        let rule_val: std.json.Value = draw_arbitrary_json(mut t, 3u64)
+        let data_val: std.json.Value = draw_arbitrary_json(mut t, 2u64)
+        let comp_res: Result<CompiledLogic, LogicError> = try compile_value(rule_val)
+        match comp_res {
+            .Err(_) => visited += 1u64,
+            .Ok(compiled) => {
+                let _vars: Vec<str> = extract_variables(compiled)
+                let opt: CompiledLogic = optimize(compiled)
+                let opt2: CompiledLogic = optimize(opt)
+                assert opt2.node_count() == opt.node_count()
+                let _r1: Result<std.json.Value, LogicError> = try eng.eval(compiled, data_val)
+                let _r2: Result<std.json.Value, LogicError> = try eng.eval(opt, data_val)
+                let (_, tr): (Result<std.json.Value, LogicError>, TraceNode) = eng.evaluate_with_trace_result(compiled, data_val)
+                let tr_json: str = trace_to_json(tr)
+                assert tr_json.len() > 0u64
+                visited += 1u64
+            },
+        }
+    }
+    assert visited == 25u64
+}
+
+test "fuzz: arbitrary raw text inputs never trap in compile_str or eval_json" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let alpha: [u8] = "{}[]\":,0123456789-+.eEtruefalsnvarif!<>="
+    let handled: u64 = 0u64
+    for _ in 0u64..30u64 {
+        let n: u64 = t.pick(40u64)
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+        for _ in 0u64..n {
+            b.push_byte(alpha[t.pick(alpha.len())])
+        }
+        let s: str = b.to_str() ?? ""
+        let r: Result<std.json.Value, LogicError> = try eval_json(s, "{}")
+        if r.is_ok() || r.is_err() {
+            handled += 1u64
+        }
+    }
+    assert handled == 30u64
+}

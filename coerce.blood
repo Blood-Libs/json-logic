@@ -1,0 +1,647 @@
+/// JSONLogic truthiness, numeric/string coercion, strict & loose equality,
+/// ordered comparisons, and clean JSON value helpers.
+namespace json_logic
+
+/// Pure deterministic SipHash key for HashDoS-resistant object key maps (`caps: []`).
+@inline
+pub fn pure_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x6au8, 0x73u8, 0x6fu8, 0x6eu8, 0x6cu8, 0x6fu8, 0x67u8, 0x69u8,
+        0x63u8, 0x5fu8, 0x62u8, 0x6cu8, 0x6fu8, 0x6fu8, 0x64u8, 0x31u8,
+    ])
+}
+
+/// Builds a `std.json.Value.List` from a `Vec<std.json.Value>`.
+pub fn value_list_from_vec(move xs: Vec<std.json.Value>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for x in move xs {
+        items.push(move x)
+    }
+    .List { items }
+}
+
+/// Parses an exact signed 64-bit integer from a plain decimal string (rejects whitespace,
+/// leading `+`, fractions, exponents, and leading zeros except `"0"` / `"-0"`).
+pub fn parse_exact_i64(text: str) -> Option<i64> {
+    let b: [u8] = text
+    let n: u64 = b.len()
+    if n == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    if b[0] == '-' {
+        i = 1u64
+        if i >= n {
+            return .None
+        }
+    }
+    let digits: u64 = n - i
+    if digits > 19u64 {
+        return .None
+    }
+    let first: u8 = b[i]
+    if first == '0' {
+        if digits == 1u64 {
+            return .Some(0i64)
+        }
+        return .None
+    }
+    if first < '1' || first > '9' {
+        return .None
+    }
+    let j: u64 = i
+    while j < n {
+        let c: u8 = b[j]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        j += 1u64
+    }
+    try {
+        .Some(std.num.parse_i64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// Parses a non-negative array index (`0`, `1`, ...) from `text`.
+pub fn parse_array_index(text: str) -> Option<u64> {
+    let b: [u8] = text
+    let n: u64 = b.len()
+    if n == 0u64 || n > 19u64 {
+        return .None
+    }
+    if b[0] == '0' {
+        return if n == 1u64 { .Some(0u64) } else { .None }
+    }
+    if b[0] < '1' || b[0] > '9' {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..n {
+        let c: u8 = b[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        acc = acc * 10u64 + (c - '0').to_u64()
+    }
+    .Some(acc)
+}
+
+/// Parses a string as a finite `f64`, rejecting `"NaN"`, `"inf"`, `"infinity"`, and overflow.
+pub fn parse_finite_f64_str(s: str) -> Option<f64> {
+    let trimmed: str = s.trim()
+    let b: [u8] = trimmed
+    let n: u64 = b.len()
+    if n == 0u64 {
+        return .None
+    }
+    let first: u8 = b[0]
+    if first != '-' && first != '+' && first != '.' && (first < '0' || first > '9') {
+        return .None
+    }
+    // Reject non-ASCII or alphabetic tokens like "NaN", "inf", "Infinity"
+    let has_digit: bool = false
+    for i in 0u64..n {
+        let c: u8 = b[i]
+        if c >= '0' && c <= '9' {
+            has_digit = true
+        } else if c == '+' || c == '-' || c == '.' || c == 'e' || c == 'E' {
+            ()
+        } else {
+            return .None
+        }
+    }
+    if !has_digit {
+        return .None
+    }
+    // Try exact i64 first, then std.num.parse_f64
+    try {
+        let f: f64 = std.num.parse_f64(trimmed)?
+        if std.f64.is_finite(f) { .Some(f) } else { .None }
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Parses a JSON number token text as a finite `f64`.
+pub fn number_text_to_f64(text: str) -> Option<f64> {
+    match parse_exact_i64(text) {
+        .Some(i) => .Some(i.to_f64()),
+        .None => try {
+            let f: f64 = std.json.decode<f64>(text)?
+            if std.f64.is_finite(f) { .Some(f) } else { .None }
+        } catch {
+            std.json.Bad { .. } => .None,
+        },
+    }
+}
+
+/// Extracts an exact `i64` from a JSON number value if it is an exact integer (rejecting
+/// fractional numbers, exponents that don't parse as integer, and out-of-range values).
+pub fn value_number_i64(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Number { value } => parse_exact_i64(value.text),
+        .Null | .Bool { .. } | .Str { .. } | .List { .. } | .Object { .. } => .None,
+    }
+}
+
+/// Extracts a finite `f64` from a JSON number value.
+pub fn value_number_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => number_text_to_f64(value.text),
+        .Null | .Bool { .. } | .Str { .. } | .List { .. } | .Object { .. } => .None,
+    }
+}
+
+/// Normalizes a finite `f64` into a clean `std.json.Value.Number` (`-0.0` -> `0`,
+/// whole floats within exact `i64` range emitted cleanly as integer or decimal).
+pub fn value_from_f64_clean(f: f64) -> std.json.Value {
+    if !std.f64.is_finite(f) {
+        return .Null
+    }
+    if f == 0.0f64 {
+        return std.json.Value.from_i64(0i64)
+    }
+    // Whole float within safe exact integer range (-2^53 .. 2^53) -> emit as integer
+    if std.f64.trunc(f) == f && f >= -9007199254740992.0f64 && f <= 9007199254740992.0f64 {
+        return std.json.Value.from_i64(f.to_i64())
+    }
+    std.json.Value.from_f64(f)
+}
+
+/// Evaluates JSONLogic truthiness under standard JSONLogic / `datalogic-rs` rules.
+///
+/// Falsy values: `null`, `false`, `0` / `0.0` / `-0.0`, `""`, `[]`, and `{}`.
+/// Truthy values: `true`, non-zero numbers, non-empty strings (including `"0"` and `"false"`),
+/// non-empty arrays, and non-empty objects.
+pub fn is_truthy(v: std.json.Value) -> bool {
+    is_truthy_with(v, .Standard)
+}
+
+/// Evaluates truthiness under an explicit `TruthinessMode`.
+pub fn is_truthy_with(v: std.json.Value, mode: TruthinessMode) -> bool {
+    match mode {
+        .StrictBoolean => match v {
+            .Null => false,
+            .Bool { value } => value,
+            .Number { .. } | .Str { .. } | .List { .. } | .Object { .. } => true,
+        },
+        .JsObjectTruthy => match v {
+            .Null => false,
+            .Bool { value } => value,
+            .Number { value } => match number_text_to_f64(value.text) {
+                .Some(f) => f != 0.0f64 && !std.f64.is_nan(f),
+                .None => false,
+            },
+            .Str { value } => value.len() > 0u64,
+            .List { items } => items.len() > 0u64,
+            .Object { .. } => true,
+        },
+        .Standard => match v {
+            .Null => false,
+            .Bool { value } => value,
+            .Number { value } => match number_text_to_f64(value.text) {
+                .Some(f) => f != 0.0f64 && !std.f64.is_nan(f),
+                .None => false,
+            },
+            .Str { value } => value.len() > 0u64,
+            .List { items } => items.len() > 0u64,
+            .Object { keys, values } => std.num.min<u64>(keys.len(), values.len()) > 0u64,
+        },
+    }
+}
+
+/// Coerces a JSON value to an exact `i64` (following JSONLogic numeric coercion rules).
+pub fn coerce_to_i64(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Number { value } => parse_exact_i64(value.text),
+        .Str { value } => {
+            if value.len() == 0u64 {
+                .Some(0i64)
+            } else {
+                parse_exact_i64(value)
+            }
+        },
+        .Bool { value } => .Some(if value { 1i64 } else { 0i64 }),
+        .Null => .Some(0i64),
+        .List { .. } | .Object { .. } => .None,
+    }
+}
+
+/// Coerces a JSON value to a finite `f64` (following JSONLogic numeric coercion rules).
+pub fn coerce_to_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => number_text_to_f64(value.text),
+        .Str { value } => {
+            if value.len() == 0u64 {
+                .Some(0.0f64)
+            } else {
+                parse_finite_f64_str(value)
+            }
+        },
+        .Bool { value } => .Some(if value { 1.0f64 } else { 0.0f64 }),
+        .Null => .Some(0.0f64),
+        .List { .. } | .Object { .. } => .None,
+    }
+}
+
+/// Coerces a JSON value to its string form for `cat` and `substr` (`null` -> `""`).
+pub fn value_to_string(v: std.json.Value) -> str {
+    match v {
+        .Null => "",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Str { value } => value.clone(),
+        .Number { value } => value.text.clone(),
+        .List { .. } | .Object { .. } => v.encode(),
+    }
+}
+
+/// Returns the JSONLogic `type` name of `v`.
+pub fn value_type_name(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { .. } => "boolean",
+        .Number { .. } => "number",
+        .Str { .. } => "string",
+        .List { .. } => "array",
+        .Object { .. } => "object",
+    }
+}
+
+/// Exact numeric equality between two JSON number texts (preserves full `i64` precision above `2^53`).
+pub fn numbers_equal(a_text: str, b_text: str) -> bool {
+    let ai: Option<i64> = parse_exact_i64(a_text)
+    let bi: Option<i64> = parse_exact_i64(b_text)
+    match (ai, bi) {
+        (.Some(x), .Some(y)) => x == y,
+        (.Some(x), .None) => match number_text_to_f64(b_text) {
+            .Some(fy) => {
+                if x < -9007199254740992i64 || x > 9007199254740992i64 {
+                    if std.f64.trunc(fy) != fy { return false }
+                }
+                x.to_f64() == fy
+            },
+            .None => false,
+        },
+        (.None, .Some(y)) => match number_text_to_f64(a_text) {
+            .Some(fx) => {
+                if y < -9007199254740992i64 || y > 9007199254740992i64 {
+                    if std.f64.trunc(fx) != fx { return false }
+                }
+                fx == y.to_f64()
+            },
+            .None => false,
+        },
+        (.None, .None) => match (number_text_to_f64(a_text), number_text_to_f64(b_text)) {
+            (.Some(fx), .Some(fy)) => fx == fy,
+            _ => a_text == b_text,
+        },
+    }
+}
+
+/// Compares two JSON number texts returning `-1i8` (`<`), `0i8` (`==`), or `1i8` (`>`).
+pub fn numbers_cmp(a_text: str, b_text: str) -> Option<i8> {
+    let ai: Option<i64> = parse_exact_i64(a_text)
+    let bi: Option<i64> = parse_exact_i64(b_text)
+    match (ai, bi) {
+        (.Some(x), .Some(y)) => {
+            if x < y { .Some(-1i8) } else if x > y { .Some(1i8) } else { .Some(0i8) }
+        },
+        _ => match (number_text_to_f64(a_text), number_text_to_f64(b_text)) {
+            (.Some(fx), .Some(fy)) => {
+                if fx < fy { .Some(-1i8) } else if fx > fy { .Some(1i8) } else { .Some(0i8) }
+            },
+            _ => .None,
+        },
+    }
+}
+
+/// Order-independent strict structural equality (`===`) between two JSON values with depth guard.
+pub fn strict_eq(a: std.json.Value, b: std.json.Value, max_depth: u64) -> bool fails { LogicError } {
+    strict_eq_depth(a, b, 0u64, max_depth)?
+}
+
+priv fn strict_eq_depth(
+    a: std.json.Value,
+    b: std.json.Value,
+    depth: u64,
+    max_depth: u64,
+) -> bool fails { LogicError } {
+    if depth > max_depth {
+        fail LogicError.MaxDepthExceeded { limit: max_depth }
+    }
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { value: x }, .Bool { value: y }) => x == y,
+        (.Str { value: x }, .Str { value: y }) => x == y,
+        (.Number { value: x }, .Number { value: y }) => numbers_equal(x.text, y.text),
+        (.List { items: xs }, .List { items: ys }) => {
+            if xs.len() != ys.len() {
+                return false
+            }
+            for i in 0u64..xs.len() {
+                if !strict_eq_depth(xs.get(i), ys.get(i), depth + 1u64, max_depth)? {
+                    return false
+                }
+            }
+            true
+        },
+        (.Object { keys: ak, values: av }, .Object { keys: bk, values: bv }) => {
+            let an: u64 = std.num.min<u64>(ak.len(), av.len())
+            let bn: u64 = std.num.min<u64>(bk.len(), bv.len())
+            let amap: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(pure_sip_key())
+            for i in 0u64..an {
+                amap.insert(ak.get(i).clone(), i)
+            }
+            let bmap: std.SecureMap<str, u64> = std.SecureMap.with_key<str, u64>(pure_sip_key())
+            for j in 0u64..bn {
+                bmap.insert(bk.get(j).clone(), j)
+            }
+            if amap.len() != bmap.len() {
+                return false
+            }
+            let a_keys: [str] = amap.keys_view()
+            let a_idxs: [u64] = amap.values_view()
+            for i in 0u64..a_keys.len() {
+                let k: str = a_keys[i].clone()
+                let a_idx: u64 = a_idxs[i]
+                let b_idx_opt: Option<u64> = bmap.get_cloned(k)
+                match b_idx_opt {
+                    .None => return false,
+                    .Some(b_idx) => {
+                        if !strict_eq_depth(av.get(a_idx), bv.get(b_idx), depth + 1u64, max_depth)? {
+                            return false
+                        }
+                    },
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Loose equality (`==`) following JSONLogic / `datalogic-rs` coercion rules.
+///
+/// Coercion table:
+/// - `Number` vs `String`: parses string as finite number (exact `i64` check above `2^53`).
+/// - `Number` vs `Bool`: `true -> 1`, `false -> 0`.
+/// - `String` vs `Bool`: `"true"` / `"false"` (or `"1"` / `"0"`).
+/// - `Null` vs `Number`: `null == 0`.
+/// - `Null` vs `Bool`: `null == false`.
+/// - `Null` vs `String`: `null == ""`.
+/// - `Array` vs `Array`: structural equality; incompatible composites return `false`
+///   (or fail with `LogicError.NaN` when `config.loose_equality_errors` is `true`).
+pub fn loose_eq(
+    a: std.json.Value,
+    b: std.json.Value,
+    config: EvalConfig,
+    max_depth: u64,
+) -> bool fails { LogicError } {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { value: x }, .Bool { value: y }) => x == y,
+        (.Str { value: x }, .Str { value: y }) => x == y,
+        (.Number { value: x }, .Number { value: y }) => numbers_equal(x.text, y.text),
+
+        // Number <-> String
+        (.Number { value: n }, .Str { value: s }) => loose_num_str_eq(n.text, s, config)?,
+        (.Str { value: s }, .Number { value: n }) => loose_num_str_eq(n.text, s, config)?,
+
+        // Number <-> Bool
+        (.Number { value: n }, .Bool { value: bv }) => match number_text_to_f64(n.text) {
+            .Some(f) => f == (if bv { 1.0f64 } else { 0.0f64 }),
+            .None => false,
+        },
+        (.Bool { value: bv }, .Number { value: n }) => match number_text_to_f64(n.text) {
+            .Some(f) => f == (if bv { 1.0f64 } else { 0.0f64 }),
+            .None => false,
+        },
+
+        // String <-> Bool
+        (.Str { value: s }, .Bool { value: bv }) => s == (if bv { "true" } else { "false" }),
+        (.Bool { value: bv }, .Str { value: s }) => s == (if bv { "true" } else { "false" }),
+
+        // Null <-> Scalar
+        (.Null, .Number { value: n }) => match number_text_to_f64(n.text) {
+            .Some(f) => f == 0.0f64,
+            .None => false,
+        },
+        (.Number { value: n }, .Null) => match number_text_to_f64(n.text) {
+            .Some(f) => f == 0.0f64,
+            .None => false,
+        },
+        (.Null, .Bool { value: bv }) => !bv,
+        (.Bool { value: bv }, .Null) => !bv,
+        (.Null, .Str { value: s }) => s.len() == 0u64,
+        (.Str { value: s }, .Null) => s.len() == 0u64,
+
+        // Collections
+        (.List { .. }, .List { .. }) => {
+            if strict_eq(a, b, max_depth)? {
+                true
+            } else if config.loose_equality_errors {
+                fail LogicError.NaN { op: "==" }
+            } else {
+                false
+            }
+        },
+        (.Object { .. }, .Object { .. }) => false,
+        _ => {
+            if config.loose_equality_errors {
+                fail LogicError.NaN { op: "==" }
+            }
+            false
+        },
+    }
+}
+
+priv fn loose_num_str_eq(num_text: str, s: str, config: EvalConfig) -> bool fails { LogicError } {
+    match parse_finite_f64_str(s) {
+        .Some(sf) => {
+            match number_text_to_f64(num_text) {
+                .Some(nf) => {
+                    if nf != sf {
+                        return false
+                    }
+                    // Above 2^53, confirm exact integer match when both are integers
+                    match (parse_exact_i64(num_text), parse_exact_i64(s.trim())) {
+                        (.Some(ni), .Some(si)) => ni == si,
+                        _ => true,
+                    }
+                },
+                .None => false,
+            }
+        },
+        .None => {
+            if config.loose_equality_errors {
+                fail LogicError.NaN { op: "==" }
+            }
+            false
+        },
+    }
+}
+
+/// Compares two strings lexicographically by raw UTF-8 bytes (`-1i8`, `0i8`, `1i8`).
+pub fn str_cmp(a: str, b: str) -> i8 {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n: u64 = std.num.min<u64>(ab.len(), bb.len())
+    for i in 0u64..n {
+        if ab[i] < bb[i] { return -1i8 }
+        if ab[i] > bb[i] { return 1i8 }
+    }
+    if ab.len() < bb.len() { -1i8 } else if ab.len() > bb.len() { 1i8 } else { 0i8 }
+}
+
+/// Applies an ordered comparison (`<`, `<=`, `>`, `>=`) between two JSON values.
+pub fn compare_ordered(
+    a: std.json.Value,
+    b: std.json.Value,
+    op: OpKind,
+    config: EvalConfig,
+) -> bool fails { LogicError } {
+    // Fast path: Number vs Number
+    match (a, b) {
+        (.Number { value: x }, .Number { value: y }) => {
+            return match numbers_cmp(x.text, y.text) {
+                .Some(ord) => eval_ord_i8(ord, op),
+                .None => false,
+            }
+        },
+        (.Str { value: x }, .Str { value: y }) => {
+            return eval_ord_i8(str_cmp(x, y), op)
+        },
+        _ => (),
+    }
+
+    // Collections cannot be ordered
+    if a.is_array() || a.is_object() || b.is_array() || b.is_object() {
+        if config.ordered_comparison_errors {
+            fail LogicError.NaN { op: op.name() }
+        }
+        return false
+    }
+
+    // Coerce scalars to numbers
+    let la: Option<f64> = coerce_to_f64(a)
+    let rb: Option<f64> = coerce_to_f64(b)
+    match (la, rb) {
+        (.Some(fa), .Some(fb)) => {
+            // Preserve exact integer comparison when both coerce to exact i64
+            match (coerce_to_i64(a), coerce_to_i64(b)) {
+                (.Some(ia), .Some(ib)) => {
+                    let ord: i8 = if ia < ib { -1i8 } else if ia > ib { 1i8 } else { 0i8 }
+                    eval_ord_i8(ord, op)
+                },
+                _ => eval_ord_f64(fa, fb, op),
+            }
+        },
+        _ => {
+            if config.ordered_comparison_errors && ((a.is_number() && b.is_str()) || (a.is_str() && b.is_number())) {
+                fail LogicError.NaN { op: op.name() }
+            }
+            false
+        },
+    }
+}
+
+priv fn eval_ord_i8(ord: i8, op: OpKind) -> bool {
+    match op {
+        .Lt => ord < 0i8,
+        .Le => ord <= 0i8,
+        .Gt => ord > 0i8,
+        .Ge => ord >= 0i8,
+        _ => false,
+    }
+}
+
+priv fn eval_ord_f64(a: f64, b: f64, op: OpKind) -> bool {
+    match op {
+        .Lt => a < b,
+        .Le => a <= b,
+        .Gt => a > b,
+        .Ge => a >= b,
+        _ => false,
+    }
+}
+
+/// Checks if two JSON values are semantically equal (helper for tests and assertions).
+pub fn json_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    strict_eq(a, b, 256u64) ?? false
+}
+
+/// Checks whether `b` is a UTF-8 scalar leading byte (not a continuation byte `10xxxxxx`).
+@inline
+priv fn is_utf8_lead(b: u8) -> bool {
+    (b & 0xc0u8) != 0x80u8
+}
+
+/// Counts Unicode scalar values (characters) in a valid UTF-8 string `s`.
+pub fn utf8_char_count(s: str) -> u64 {
+    let bs: [u8] = s
+    let count: u64 = 0u64
+    for i in 0u64..bs.len() {
+        if is_utf8_lead(bs[i]) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Returns the byte offset of the `char_idx`-th Unicode scalar in `s`, or `s.len()` if past end.
+pub fn utf8_char_to_byte(s: str, char_idx: u64) -> u64 {
+    if char_idx == 0u64 {
+        return 0u64
+    }
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    let seen: u64 = 0u64
+    for i in 0u64..n {
+        if is_utf8_lead(bs[i]) {
+            if seen == char_idx {
+                return i
+            }
+            seen += 1u64
+        }
+    }
+    n
+}
+
+/// Computes JSONLogic `substr(text, start, length?)` on Unicode scalar indices.
+///
+/// Negative `start` counts backward from the end (clamped to `0`).
+/// Positive `length` takes up to `length` chars starting at `start`.
+/// Negative `length` specifies the number of chars to omit from the end of `text`.
+pub fn eval_substr(text: str, start: i64, length_opt: Option<i64>) -> str {
+    let total: u64 = utf8_char_count(text)
+    let actual_start: u64 = if start < 0i64 {
+        let back: u64 = if start == std.i64.MIN { total } else { (0i64 - start).to_u64() }
+        if back >= total { 0u64 } else { total - back }
+    } else {
+        let pos: u64 = start.to_u64()
+        if pos > total { total } else { pos }
+    }
+    let actual_end: u64 = match length_opt {
+        .None => total,
+        .Some(len) => {
+            if len < 0i64 {
+                let trim: u64 = if len == std.i64.MIN { total } else { (0i64 - len).to_u64() }
+                let end_pos: u64 = if trim >= total { 0u64 } else { total - trim }
+                if end_pos < actual_start { actual_start } else { end_pos }
+            } else {
+                let take: u64 = len.to_u64()
+                let rem: u64 = total - actual_start
+                if take >= rem { total } else { actual_start + take }
+            }
+        },
+    }
+    if actual_start >= actual_end {
+        return ""
+    }
+    let b_start: u64 = utf8_char_to_byte(text, actual_start)
+    let b_end: u64 = utf8_char_to_byte(text, actual_end)
+    text[b_start..b_end].clone()
+}

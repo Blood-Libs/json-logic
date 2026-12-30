@@ -1,0 +1,9 @@
+/// Pure Blood JSONLogic compiler, evaluator, static optimizer, dependency analyzer,
+/// and trace explainer. Zero capabilities (`caps: []`), zero `unsafe`, zero external
+/// dependencies, freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "json_logic"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

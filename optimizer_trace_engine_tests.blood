@@ -1,0 +1,357 @@
+/// Deep unit tests for static variable extraction (`extract_variables`), static AST
+/// optimization (`optimize`), trace explanation (`evaluate_with_trace`, `trace_to_json`),
+/// pure `log` capture, custom operators (`Engine.register_op` + `CustomOps` service),
+/// anti-DoS `EvalLimits`, and `EvalConfig` modes.
+namespace json_logic
+
+test "extract_variables: discovers var, val, exists, missing, missing_some, and up-level val" {
+    let r1: CompiledLogic = compile_str(
+        "{\"and\":[{\">\":[{\"var\":\"user.age\"},18]},{\"==\":[{\"var\":\"user.country\"},\"BR\"]},{\"missing\":[\"email\",\"user.age\"]},{\"missing_some\":[1,[\"phone\",\"whatsapp\"]]},{\"exists\":[\"kyc\",\"verified\"]}]}",
+    )?
+    let vars1: Vec<str> = extract_variables(r1)
+    assert vars1.len() == 6u64
+    assert vars1[0u64] == "user.age"
+    assert vars1[1u64] == "user.country"
+    assert vars1[2u64] == "email"
+    assert vars1[3u64] == "phone"
+    assert vars1[4u64] == "whatsapp"
+    assert vars1[5u64] == "kyc.verified"
+
+    // `missing` over `merge` + `if` discovers conditional required fields and condition variable
+    let r2: CompiledLogic = compile_str(
+        "{\"missing\":{\"merge\":[\"vin\",{\"if\":[{\"var\":\"financing\"},[\"apr\"],[]]}]}}",
+    )?
+    let vars2: Vec<str> = extract_variables(r2)
+    assert vars2.len() == 3u64
+    assert vars2[0u64] == "vin"
+    assert vars2[1u64] == "apr"
+    assert vars2[2u64] == "financing"
+
+    // Iterator scoping: source collection + up-level root reference extracted; local fields excluded from root vars
+    let r3: CompiledLogic = compile_str(
+        "{\"filter\":[{\"var\":\"orders\"},{\">\":[{\"var\":\"amount\"},{\"val\":[[2],\"min_threshold\"]}]}]}",
+    )?
+    let root_vars: Vec<str> = extract_variables(r3)
+    assert root_vars.len() == 2u64
+    assert root_vars[0u64] == "orders"
+    assert root_vars[1u64] == "min_threshold"
+
+    let all_vars: Vec<str> = extract_all_variables(r3)
+    assert all_vars.len() == 3u64
+    assert all_vars[0u64] == "orders"
+    assert all_vars[1u64] == "amount"
+    assert all_vars[2u64] == "min_threshold"
+
+    // Reduce: source + initial accumulator extracted; `current`/`accumulator` excluded
+    let r4: CompiledLogic = compile_str(
+        "{\"reduce\":[{\"var\":\"items\"},{\"+\":[{\"var\":\"accumulator\"},{\"var\":\"current.price\"}]},{\"var\":\"base_fee\"}]}",
+    )?
+    let vars4: Vec<str> = extract_variables(r4)
+    assert vars4.len() == 2u64
+    assert vars4[0u64] == "items"
+    assert vars4[1u64] == "base_fee"
+}
+
+test "optimizer: constant folding, dead-branch elimination, bool simplification, partial fold, and compaction" {
+    // 1. Pure constant expression folds into a single Literal node!
+    let c1: CompiledLogic = compile_str("{\"+\":[10,{\"*\":[2,3]},{\"-\":[5,1]}]}")?
+    assert c1.node_count() > 1u64
+    let o1: CompiledLogic = optimize(c1)
+    assert o1.node_count() == 1u64
+    assert json_equal(o1.eval(.Null)?, std.json.Value.from_i64(20i64))
+
+    // 2. Dead branch elimination on `if` (and dead branch error never executes!)
+    let c2: CompiledLogic = compile_str("{\"if\":[{\">\":[10,2]},{\"+\":[{\"var\":\"x\"},1]},{\"/\":[1,0]}]}")?
+    let o2: CompiledLogic = optimize(c2)
+    assert o2.node_count() < c2.node_count()
+    let data2: std.json.Value = parse_json_or_err("{\"x\":41}")?
+    assert json_equal(o2.eval(data2)?, std.json.Value.from_i64(42i64))
+
+    // 3. Multi-clause `if` trims statically-false clauses and collapses tail when condition is true
+    let c3: CompiledLogic = compile_str("{\"if\":[false,\"a\",{\"var\":\"flag\"},\"b\",true,\"c\",\"dead\"]}")?
+    let o3: CompiledLogic = optimize(c3)
+    assert json_equal(o3.eval_str("{\"flag\":true}")?, .Str { value: "b" })
+    assert json_equal(o3.eval_str("{\"flag\":false}")?, .Str { value: "c" })
+    assert o3.node_count() < c3.node_count()
+
+    // 4. `and` / `or` identity stripping and absorbing short-circuit
+    let c4: CompiledLogic = compile_str("{\"and\":[true,1,\"ok\",{\"var\":\"x\"}]}")?
+    let o4: CompiledLogic = optimize(c4)
+    assert o4.node_count() == 1u64
+    assert json_equal(o4.eval_str("{\"x\":7}")?, std.json.Value.from_i64(7i64))
+
+    let c5: CompiledLogic = compile_str("{\"or\":[false,0,\"\",{\"var\":\"x\"}]}")?
+    let o5: CompiledLogic = optimize(c5)
+    assert o5.node_count() == 1u64
+    assert json_equal(o5.eval_str("{\"x\":9}")?, std.json.Value.from_i64(9i64))
+
+    let c6: CompiledLogic = compile_str("{\"and\":[0,{\"var\":\"x\"}]}")?
+    let o6: CompiledLogic = optimize(c6)
+    assert o6.node_count() == 1u64
+    assert json_equal(o6.eval_str("{\"x\":99}")?, std.json.Value.from_i64(0i64))
+
+    // 5. `!` and `!!` strength reduction + redundant `!!` over boolean-producing op
+    let c7: CompiledLogic = compile_str("{\"!\":[{\"!\":[{\"var\":\"x\"}]}]}")?
+    let o7: CompiledLogic = optimize(c7)
+    assert o7.node_count() == 2u64
+    assert json_equal(o7.eval_str("{\"x\":\"hi\"}")?, .Bool { value: true })
+    assert json_equal(o7.eval_str("{\"x\":0}")?, .Bool { value: false })
+
+    let c8: CompiledLogic = compile_str("{\"!!\":[{\">\":[{\"var\":\"x\"},5]}]}")?
+    let o8: CompiledLogic = optimize(c8)
+    assert o8.node_count() == 3u64
+    assert json_equal(o8.eval_str("{\"x\":10}")?, .Bool { value: true })
+    assert json_equal(o8.eval_str("{\"x\":2}")?, .Bool { value: false })
+
+    // 6. Partial folding: adjacent strings in `cat` & leading ints in `+`
+    let c9: CompiledLogic = compile_str("{\"cat\":[\"Hello, \",\"World \",{\"var\":\"name\"},\"!\",\"!\"]}")?
+    let o9: CompiledLogic = optimize(c9)
+    assert o9.node_count() < c9.node_count()
+    assert json_equal(o9.eval_str("{\"name\":\"Ada\"}")?, .Str { value: "Hello, World Ada!!" })
+
+    let c10: CompiledLogic = compile_str("{\"+\":[10,20,{\"var\":\"x\"},5]}")?
+    let o10: CompiledLogic = optimize(c10)
+    assert o10.node_count() < c10.node_count()
+    assert json_equal(o10.eval_str("{\"x\":7}")?, std.json.Value.from_i64(42i64))
+
+    // 7. Side-effecting `log` and failing expressions are NEVER folded away!
+    let c_log: CompiledLogic = compile_str("{\"+\":[{\"log\":10},5]}")?
+    let o_log: CompiledLogic = optimize(c_log)
+    let ctx: EvalContext = EvalContext.new()
+    let v_log: std.json.Value = o_log.eval_with_context(.Null, mut ctx)?
+    assert json_equal(v_log, std.json.Value.from_i64(15i64))
+    assert ctx.logs.len() == 1u64
+    assert json_equal(ctx.logs[0u64], std.json.Value.from_i64(10i64))
+
+    let c_div0: CompiledLogic = compile_str("{\"/\":[1,0]}")?
+    let o_div0: CompiledLogic = optimize(c_div0)
+    let div0_res: Result<std.json.Value, LogicError> = try o_div0.eval(.Null)
+    assert div0_res.is_err()
+
+    // 8. Pure constant folding inside closed map pipeline
+    let c_map: CompiledLogic = compile_str("{\"map\":[[1,2,3],{\"*\":[{\"var\":\"\"},10]}]}")?
+    let o_map: CompiledLogic = optimize(c_map)
+    assert o_map.node_count() == 1u64
+    assert json_equal(o_map.eval(.Null)?, parse_json_or_err("[10,20,30]")?)
+}
+
+test "trace explainer: credit-rule audit tree, short-circuit omission, iterations, errors, and trace_to_json" {
+    let rule: CompiledLogic = compile_str(
+        "{\"if\":[{\"and\":[{\">=\":[{\"var\":\"score\"},700]},{\"<\":[{\"var\":\"dti\"},0.4]}]},\"APPROVED\",\"REVIEW\"]}",
+    )?
+    let data: std.json.Value = parse_json_or_err("{\"score\":750,\"dti\":0.25}")?
+    let (res, tr): (std.json.Value, TraceNode) = evaluate_with_trace(rule, data)?
+
+    assert json_equal(res, .Str { value: "APPROVED" })
+    assert tr.op == "if"
+    assert tr.error.is_none()
+    // `if` took the true branch -> exactly 2 children traced (condition + then), `else` omitted!
+    assert tr.children.len() == 2u64
+    assert tr.children[0u64].op == "and"
+    assert json_equal(tr.children[0u64].result, .Bool { value: true })
+    assert tr.children[1u64].op == "literal"
+    assert json_equal(tr.children[1u64].result, .Str { value: "APPROVED" })
+
+    // Serialize via std.json.Writer and verify valid RFC 8259 JSON roundtrip
+    let tr_json: str = trace_to_json(tr)
+    let parsed: std.json.Value = std.json.Value.parse(tr_json)?
+    assert json_equal(parsed.get("op") ?? .Null, .Str { value: "if" })
+    assert json_equal(parsed.get("result") ?? .Null, .Str { value: "APPROVED" })
+
+    // Short-circuit false on first `and` operand omits second operand in trace!
+    let low_score: std.json.Value = parse_json_or_err("{\"score\":500,\"dti\":0.1}")?
+    let (res2, tr2): (std.json.Value, TraceNode) = evaluate_with_trace(rule, low_score)?
+    assert json_equal(res2, .Str { value: "REVIEW" })
+    assert tr2.children[0u64].op == "and"
+    assert tr2.children[0u64].children.len() == 1u64
+
+    // Iterator tracing records per-iteration index and local element `input`
+    let map_rule: CompiledLogic = compile_str("{\"map\":[{\"var\":\"xs\"},{\"*\":[{\"var\":\"\"},2]}]}")?
+    let (mres, mtr): (std.json.Value, TraceNode) = evaluate_with_trace(map_rule, parse_json_or_err("{\"xs\":[3,5]}")?)?
+    assert json_equal(mres, parse_json_or_err("[6,10]")?)
+    assert mtr.children.len() == 3u64
+    assert mtr.children[1u64].iteration == .Some(0u64)
+    assert json_equal(mtr.children[1u64].input, std.json.Value.from_i64(3i64))
+    assert json_equal(mtr.children[1u64].result, std.json.Value.from_i64(6i64))
+    assert mtr.children[2u64].iteration == .Some(1u64)
+    assert json_equal(mtr.children[2u64].input, std.json.Value.from_i64(5i64))
+    assert json_equal(mtr.children[2u64].result, std.json.Value.from_i64(10i64))
+
+    // Error trace captures failure diagnostic cleanly
+    let err_rule: CompiledLogic = compile_str("{\"+\":[1,{\"/\":[10,0]}]}")?
+    let (eres, etr): (Result<std.json.Value, LogicError>, TraceNode) = evaluate_with_trace_result(err_rule, .Null)
+    assert eres.is_err()
+    assert etr.error.is_some()
+    let etr_parsed: std.json.Value = std.json.Value.parse(trace_to_json(etr))?
+    assert etr_parsed.get_view("error").is_some()
+}
+
+priv fn op_double(args: Vec<std.json.Value>, _data: std.json.Value) -> Result<std.json.Value, LogicError> {
+    if args.is_empty() {
+        return .Err(.InvalidArguments { op: "double", message: "expected 1 argument" })
+    }
+    match coerce_to_i64(args[0u64]) {
+        .Some(i) => .Ok(std.json.Value.from_i64(i * 2i64)),
+        .None => .Err(.NaN { op: "double" }),
+    }
+}
+
+priv fn op_greet(args: Vec<std.json.Value>, data: std.json.Value) -> Result<std.json.Value, LogicError> {
+    let prefix: str = if args.is_empty() { "hi" } else { value_to_string(args[0u64]) }
+    let who: str = match data.get_view("user") {
+        .Some(v) => value_to_string(v.to_owned()),
+        .None => "anon",
+    }
+    .Ok(.Str { value: "${prefix}, ${who}" })
+}
+
+priv layer StatefulCustomOps: CustomOps {
+    fn call_op(name: str, args: Vec<std.json.Value>, _data: std.json.Value) -> Option<std.json.Value> fails { LogicError } {
+        if name == "triple" {
+            if args.is_empty() {
+                fail LogicError.InvalidArguments { op: "triple", message: "missing arg" }
+            }
+            let n: i64 = coerce_to_i64(args[0u64]) ?? 0i64
+            return .Some(std.json.Value.from_i64(n * 3i64))
+        }
+        .None
+    }
+}
+
+test "engine: pure log buffer, register_op custom operators, and CustomOps service layer" {
+    // 1. Pure `log` capture buffer (zero OS/stdout I/O)
+    let log_rule: CompiledLogic = compile_str("{\"+\":[{\"log\":{\"var\":\"a\"}},{\"log\":{\"*\":[\"3\",2]}}]}")?
+    let ctx: EvalContext = EvalContext.new()
+    let lv: std.json.Value = log_rule.eval_with_context(parse_json_or_err("{\"a\":10}")?, mut ctx)?
+    assert json_equal(lv, std.json.Value.from_i64(16i64))
+    assert ctx.logs.len() == 2u64
+    assert json_equal(ctx.logs[0u64], std.json.Value.from_i64(10i64))
+    assert json_equal(ctx.logs[1u64], std.json.Value.from_i64(6i64))
+    assert ctx.steps > 0u64
+
+    // 2. Engine.register_op + trace integration
+    let engine: Engine = Engine.new()
+    engine.register_op("double", op_double)
+    engine.register_op("greet", op_greet)
+    assert engine.has_op("double")
+    assert !engine.has_op("missing_op")
+
+    let r1: CompiledLogic = engine.compile_str("{\"+\":[{\"double\":21},{\"double\":{\"var\":\"x\"}}]}")?
+    assert json_equal(engine.eval(r1, parse_json_or_err("{\"x\":4}")?)?, std.json.Value.from_i64(50i64))
+
+    let r2: CompiledLogic = engine.compile_str("{\"greet\":\"hello\"}")?
+    let (gv, gtr): (std.json.Value, TraceNode) = engine.evaluate_with_trace(r2, parse_json_or_err("{\"user\":\"Ada\"}")?)?
+    assert json_equal(gv, .Str { value: "hello, Ada" })
+    assert gtr.op == "greet"
+
+    // 3. Stateful `CustomOps` service layer
+    let r3: CompiledLogic = compile_str("{\"triple\":14}")?
+    let ctx3: EvalContext = EvalContext.new()
+    provide { StatefulCustomOps } {
+        let tv: std.json.Value = r3.eval_with_custom(.Null, mut ctx3)?
+        assert json_equal(tv, std.json.Value.from_i64(42i64))
+    }
+}
+
+test "limits & config: max_depth, max_steps, max_output_items, and EvalConfig policies" {
+    // 1. Compile max_depth enforcement (default 128, custom 4)
+    let deep_rule: str = "{\"!\":{\"!\":{\"!\":{\"!\":{\"!\":true}}}}}"
+    let deep_res: Result<CompiledLogic, LogicError> =
+        try compile_str_with_options(deep_rule, CompileOptions { max_depth: 3u64, preserve_structure: false })
+    assert deep_res.is_err()
+
+    // 2. Eval max_steps enforcement
+    let lim_steps: EvalLimits = EvalLimits { max_steps: 5u64, max_depth: 128u64, max_output_items: 100u64 }
+    let big_map: CompiledLogic = compile_str("{\"map\":[[1,2,3,4,5,6,7,8,9,10],{\"+\":[{\"var\":\"\"},1]}]}")?
+    let step_res: Result<std.json.Value, LogicError> = try big_map.eval_with_limits(.Null, lim_steps)
+    assert step_res.is_err()
+
+    // 3. Eval max_output_items enforcement on merge & map
+    let lim_out: EvalLimits = EvalLimits { max_steps: 1000u64, max_depth: 128u64, max_output_items: 3u64 }
+    let merge_rule: CompiledLogic = compile_str("{\"merge\":[[1,2],[3,4]]}")?
+    let merge_res: Result<std.json.Value, LogicError> = try merge_rule.eval_with_limits(.Null, lim_out)
+    assert merge_res.is_err()
+    let map_res: Result<std.json.Value, LogicError> = try big_map.eval_with_limits(.Null, lim_out)
+    assert map_res.is_err()
+
+    // 4. EvalConfig knobs: JsObjectTruthy, NanHandling, DivisionByZeroMode, MissingVarMode
+    let js_cfg: EvalConfig = EvalConfig {
+        truthiness: .JsObjectTruthy,
+        nan_handling: .IgnoreValue,
+        div_by_zero: .ReturnNull,
+        loose_equality_errors: false,
+        ordered_comparison_errors: false,
+        missing_var: .Error,
+    }
+    let eng: Engine = Engine.with_config(js_cfg, EvalLimits.default())
+    assert json_equal(eng.eval_str("{\"!!\":{}}", "null")?, .Bool { value: true })
+    assert json_equal(eng.eval_str("{\"+\":[1,\"skip\",2]}", "null")?, std.json.Value.from_i64(3i64))
+    assert json_equal(eng.eval_str("{\"/\":[10,0]}", "null")?, .Null)
+    let miss_res: Result<std.json.Value, LogicError> = try eng.eval_str("{\"var\":\"absent\"}", "{}")
+    assert miss_res.is_err()
+    assert json_equal(eng.eval_str("{\"var\":[\"absent\",7]}", "{}")?, std.json.Value.from_i64(7i64))
+
+    // 5. Optimizer respects TruthinessMode (empty object {} is falsy in Standard, truthy in JsObjectTruthy)
+    let obj_if: CompiledLogic = compile_str("{\"if\":[{},\"truthy\",\"falsy\"]}")?
+    let opt_std: CompiledLogic = optimize(obj_if)
+    let opt_js: CompiledLogic = optimize_with_config(obj_if, js_cfg)
+    assert json_equal(opt_std.eval(.Null)?, .Str { value: "falsy" })
+    assert json_equal(opt_js.eval(.Null)?, .Str { value: "truthy" })
+
+    // 6. Cat growth bomb stops cleanly at max_output_items
+    let cat_bomb: CompiledLogic = compile_str(
+        "{\"reduce\":[[1,2,3,4,5,6,7,8,9,10],{\"cat\":[{\"var\":\"accumulator\"},{\"var\":\"accumulator\"}]},\"AAAAAAAA\"]}",
+    )?
+    let bomb_lim: EvalLimits = EvalLimits { max_steps: 10000u64, max_depth: 128u64, max_output_items: 4u64 }
+    let bomb_res: Result<std.json.Value, LogicError> = try cat_bomb.eval_with_limits(.Null, bomb_lim)
+    assert bomb_res.is_err()
+}
+
+test "advanced: object iteration, 3-level nested scopes, reduce computed paths, AST to_json roundtrip, and error formatting" {
+    // Object iteration in map/filter/reduce with `key` metadata
+    let obj_map: std.json.Value = eval_json(
+        "{\"map\":[{\"var\":\"m\"},{\"cat\":[{\"val\":[[1],\"key\"]},\"=\",{\"var\":\"\"}]}]}",
+        "{\"m\":{\"x\":1,\"y\":2}}",
+    )?
+    assert json_equal(obj_map, parse_json_or_err("[\"x=1\",\"y=2\"]")?)
+
+    let obj_filter: std.json.Value = eval_json(
+        "{\"filter\":[{\"var\":\"m\"},{\">\":[{\"var\":\"\"},1]}]}",
+        "{\"m\":{\"x\":1,\"y\":2,\"z\":3}}",
+    )?
+    assert json_equal(obj_filter, parse_json_or_err("{\"y\":2,\"z\":3}")?)
+
+    // Reduce with computed paths (var-computed-path.json)
+    let r_comp: std.json.Value = eval_json(
+        "{\"reduce\":[{\"var\":\"rows\"},{\"+\":[{\"var\":\"accumulator\"},{\"var\":[{\"cat\":[\"current.v\"]},10]}]},0]}",
+        "{\"rows\":[{\"v\":1},{},{\"v\":3}]}",
+    )?
+    assert json_equal(r_comp, std.json.Value.from_i64(14i64))
+
+    // 3-level nested scope addressing ([[0]], [[2]], [[4]])
+    let nested_data: str = "{\"tag\":\"ROOT\",\"a\":[{\"tag\":\"A\",\"b\":[{\"tag\":\"B\",\"c\":[{\"tag\":\"C\"}]}]}]}"
+    let nested_rule: str = "{\"map\":[{\"val\":\"a\"},{\"map\":[{\"val\":\"b\"},{\"map\":[{\"val\":\"c\"},{\"cat\":[{\"val\":[[0],\"tag\"]},\"/\",{\"val\":[[2],\"tag\"]},\"/\",{\"val\":[[4],\"tag\"]},\"/\",{\"val\":[[6],\"tag\"]}]}]}]}]}"
+    let nested_out: std.json.Value = eval_json(nested_rule, nested_data)?
+    assert json_equal(nested_out, parse_json_or_err("[[[\"C/B/A/ROOT\"]]]")?)
+
+    // CompiledLogic.to_json() roundtrip + EvalContext.clear() reuse
+    let orig: CompiledLogic = compile_str("{\"if\":[{\">\":[{\"var\":\"n\"},0]},{\"*\":[{\"var\":\"n\"},2]},0]}")?
+    assert orig.depth() >= 3u64
+    let roundtrip: CompiledLogic = compile_str(orig.to_json())?
+    let ctx: EvalContext = EvalContext.new()
+    let v1: std.json.Value = orig.eval_with_context(parse_json_or_err("{\"n\":5}")?, mut ctx)?
+    assert ctx.steps > 0u64
+    ctx.clear()
+    assert ctx.steps == 0u64
+    assert ctx.logs.is_empty()
+    let v2: std.json.Value = roundtrip.eval_with_context(parse_json_or_err("{\"n\":5}")?, mut ctx)?
+    assert json_equal(v1, v2)
+
+    // LogicError.format produces non-empty human-readable messages
+    let e1: LogicError = .MaxStepsExceeded { limit: 100u64 }
+    let e2: LogicError = .DivisionByZero { op: "/" }
+    let e3: LogicError = .CustomError { op: "my_op", message: "boom" }
+    assert e1.format().contains("100")
+    assert e2.format().contains("/")
+    assert e3.format().contains("my_op")
+}

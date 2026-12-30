@@ -1,0 +1,2135 @@
+/// JSONLogic runtime evaluator, `EvalContext`, `Engine`, custom operators (`register_op`
+/// and `CustomOps` service), scope stack, and anti-DoS resource enforcement.
+namespace json_logic
+
+/// Pure service interface for stateful custom operators (use `provide { ... }` at call site).
+pub service CustomOps {
+    /// Evaluates custom operator `name` with already-evaluated `args` and current scope `data`.
+    /// Returns `.Some(value)` if handled, or `.None` if `name` is not registered by this layer.
+    fn call_op(name: str, args: Vec<std.json.Value>, data: std.json.Value) -> Option<std.json.Value> from {} fails { LogicError }
+}
+
+/// Default empty `CustomOps` layer (handles no custom operators).
+pub layer NoCustomOps: CustomOps {
+    fn call_op(_name: str, _args: Vec<std.json.Value>, _data: std.json.Value) -> Option<std.json.Value> fails { LogicError } {
+        .None
+    }
+}
+
+/// Mutable evaluation context carrying limits, config, step meter, and pure `log` capture buffer.
+pub struct EvalContext {
+    pub limits: EvalLimits,
+    pub config: EvalConfig,
+    pub steps: u64,
+    pub logs: Vec<std.json.Value>,
+}
+
+/// Creates a fresh `EvalContext` with default `EvalConfig` and `EvalLimits`.
+pub fn EvalContext.new() -> EvalContext {
+    EvalContext {
+        limits: EvalLimits.default(),
+        config: EvalConfig.default(),
+        steps: 0u64,
+        logs: Vec.new<std.json.Value>(),
+    }
+}
+
+/// Creates a fresh `EvalContext` with custom `EvalLimits` and default `EvalConfig`.
+pub fn EvalContext.with_limits(limits: EvalLimits) -> EvalContext {
+    EvalContext {
+        limits,
+        config: EvalConfig.default(),
+        steps: 0u64,
+        logs: Vec.new<std.json.Value>(),
+    }
+}
+
+/// Creates a fresh `EvalContext` with explicit `EvalConfig` and `EvalLimits`.
+pub fn EvalContext.with_config(config: EvalConfig, limits: EvalLimits) -> EvalContext {
+    EvalContext {
+        limits,
+        config,
+        steps: 0u64,
+        logs: Vec.new<std.json.Value>(),
+    }
+}
+
+/// Resets the step counter and captured `log` buffer for reuse across evaluations.
+pub fn EvalContext.clear(mut ctx: EvalContext) {
+    ctx.steps = 0u64
+    ctx.logs.clear()
+}
+
+/// Charges `n` evaluation steps, failing with `LogicError.MaxStepsExceeded` if the budget is crossed.
+pub fn EvalContext.charge(mut ctx: EvalContext, n: u64) fails { LogicError } {
+    if n > ctx.limits.max_steps || ctx.steps > ctx.limits.max_steps - n {
+        ctx.steps = ctx.limits.max_steps
+        fail LogicError.MaxStepsExceeded { limit: ctx.limits.max_steps }
+    }
+    ctx.steps += n
+}
+
+/// Checks that an output item count does not exceed `EvalLimits.max_output_items`.
+pub fn EvalContext.check_output(ctx: EvalContext, count: u64) fails { LogicError } {
+    if count > ctx.limits.max_output_items {
+        fail LogicError.MaxOutputExceeded { limit: ctx.limits.max_output_items }
+    }
+}
+
+/// Appends a captured `log` value into `ctx.logs` (zero I/O).
+pub fn EvalContext.push_log(mut ctx: EvalContext, val: std.json.Value) fails { LogicError } {
+    ctx.check_output(ctx.logs.len() + 1u64)?
+    ctx.logs.push(val.clone())
+}
+
+/// One registered custom operator entry inside an `Engine`.
+priv struct CustomOpEntry {
+    priv name: str,
+    priv handler: fn(Vec<std.json.Value>, std.json.Value) -> Result<std.json.Value, LogicError>,
+}
+
+/// Reusable JSONLogic evaluation engine with custom operator registry, config, and limits.
+pub struct Engine {
+    pub config: EvalConfig,
+    pub limits: EvalLimits,
+    pub compile_options: CompileOptions,
+    priv ops: Vec<CustomOpEntry>,
+}
+
+/// Creates a new `Engine` with standard JSONLogic defaults.
+pub fn Engine.new() -> Engine {
+    Engine {
+        config: EvalConfig.default(),
+        limits: EvalLimits.default(),
+        compile_options: CompileOptions.default(),
+        ops: Vec.new<CustomOpEntry>(),
+    }
+}
+
+/// Creates a new `Engine` with explicit `EvalConfig` and `EvalLimits`.
+pub fn Engine.with_config(config: EvalConfig, limits: EvalLimits) -> Engine {
+    Engine {
+        config,
+        limits,
+        compile_options: CompileOptions { max_depth: limits.max_depth, preserve_structure: false },
+        ops: Vec.new<CustomOpEntry>(),
+    }
+}
+
+/// Registers (or replaces) a pure custom operator function under `name`.
+pub fn Engine.register_op(
+    mut e: Engine,
+    name: str,
+    handler: fn(Vec<std.json.Value>, std.json.Value) -> Result<std.json.Value, LogicError>,
+) {
+    for i in 0u64..e.ops.len() {
+        if e.ops[i].name == name {
+            e.ops[i] = CustomOpEntry { name: name.clone(), handler }
+            return
+        }
+    }
+    e.ops.push(CustomOpEntry { name: name.clone(), handler })
+}
+
+/// Returns `true` if a custom operator named `name` is registered on `e`.
+pub fn Engine.has_op(e: Engine, name: str) -> bool {
+    for entry in e.ops {
+        if entry.name == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Finds a registered custom operator function on `e`.
+pub fn Engine.lookup_op(
+    e: Engine,
+    name: str,
+) -> Option<fn(Vec<std.json.Value>, std.json.Value) -> Result<std.json.Value, LogicError>> {
+    for entry in e.ops {
+        if entry.name == name {
+            return .Some(entry.handler)
+        }
+    }
+    .None
+}
+
+/// Compiles a JSON rule string using `e.compile_options`.
+pub fn Engine.compile_str(e: Engine, rule_json: str) -> CompiledLogic fails { LogicError } {
+    compile_str_with_options(rule_json, e.compile_options)?
+}
+
+/// Compiles a parsed JSON rule value using `e.compile_options`.
+pub fn Engine.compile_value(e: Engine, val: std.json.Value) -> CompiledLogic fails { LogicError } {
+    compile_value_with_options(val, e.compile_options)?
+}
+
+/// Evaluates a pre-compiled rule against `data` using `e`'s config, limits, and registered operators.
+pub fn Engine.eval(e: Engine, compiled: CompiledLogic, data: std.json.Value) -> std.json.Value fails { LogicError } {
+    let ctx: EvalContext = EvalContext.with_config(e.config, e.limits)
+    e.eval_with_context(compiled, data, mut ctx)?
+}
+
+/// Evaluates a pre-compiled rule against `data` with a caller-supplied `EvalContext` (exposing `ctx.logs` and `ctx.steps`).
+pub fn Engine.eval_with_context(
+    e: Engine,
+    compiled: CompiledLogic,
+    data: std.json.Value,
+    mut ctx: EvalContext,
+) -> std.json.Value fails { LogicError } {
+    provide { NoCustomOps } {
+        e.eval_with_context_and_service(compiled, data, mut ctx)?
+    }
+}
+
+/// Evaluates a pre-compiled rule against `data` with both `Engine` operators and a caller-provided `CustomOps` layer.
+pub fn Engine.eval_with_context_and_service(
+    e: Engine,
+    compiled: CompiledLogic,
+    data: std.json.Value,
+    mut ctx: EvalContext,
+) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    let frames: Vec<ScopeFrame> = Vec.new<ScopeFrame>()
+    eval_node(e, compiled, compiled.root, data, mut frames, mut ctx, 0u64)?
+}
+
+/// Compiles and evaluates `rule_json` against `data_json` in one step on `e`.
+pub fn Engine.eval_str(e: Engine, rule_json: str, data_json: str) -> std.json.Value fails { LogicError } {
+    let compiled: CompiledLogic = e.compile_str(rule_json)?
+    let data: std.json.Value = parse_json_or_err(data_json)?
+    e.eval(compiled, data)?
+}
+
+/// One active lexical scope pushed by an array iterator (`map`, `filter`, `all`, `some`, `none`, `reduce`).
+pub enum ScopeFrame {
+    /// Item frame with optional array `index` and object `key` metadata.
+    Data { pub value: std.json.Value, pub index: Option<u64>, pub key: Option<str> },
+    /// Reduce frame binding `current` and `accumulator`.
+    Reduce { pub current: std.json.Value, pub accumulator: std.json.Value },
+}
+
+/// Materializes the current scope frame as a `std.json.Value` (used by `{"var": ""}`, `{"val": []}`, and tracing).
+pub fn current_scope_value(root: std.json.Value, frames: Vec<ScopeFrame>) -> std.json.Value {
+    let d: u64 = frames.len()
+    if d == 0u64 {
+        return root.clone()
+    }
+    scope_frame_as_value(frames[d - 1u64])
+}
+
+/// Converts a single `ScopeFrame` into a JSON value (`{"current": ..., "accumulator": ...}` for `Reduce`).
+pub fn scope_frame_as_value(frame: ScopeFrame) -> std.json.Value {
+    match frame {
+        .Data { value, .. } => value.clone(),
+        .Reduce { current, accumulator } => {
+            let ob: std.json.ObjectBuilder = std.json.object()
+            ob.push("current", current)
+            ob.push("accumulator", accumulator)
+            ob.finish()
+        },
+    }
+}
+
+/// Resolves the scope value at `level` (`0` = current, `level > 0` climbs `ceil(level/2)` frames toward root).
+priv fn scope_value_at_level(root: std.json.Value, frames: Vec<ScopeFrame>, level: u64) -> std.json.Value {
+    let d: u64 = frames.len()
+    if d == 0u64 {
+        return root.clone()
+    }
+    if level == 0u64 {
+        return scope_frame_as_value(frames[d - 1u64])
+    }
+    let climb: u64 = (level + 1u64) / 2u64
+    if climb >= d {
+        root.clone()
+    } else {
+        scope_frame_as_value(frames[d - 1u64 - climb])
+    }
+}
+
+/// Resolves iterator metadata (`index` / `key`) at odd `level` (`1` = innermost, `3` = enclosing, ...).
+priv fn resolve_metadata(frames: Vec<ScopeFrame>, level: u64, meta: MetaHint) -> std.json.Value {
+    if level == 0u64 || (level % 2u64) == 0u64 {
+        return .Null
+    }
+    let climb: u64 = (level - 1u64) / 2u64
+    let d: u64 = frames.len()
+    if climb >= d {
+        return .Null
+    }
+    match frames[d - 1u64 - climb] {
+        .Data { index, key, .. } => match meta {
+            .Index => match index {
+                .Some(idx) => std.json.Value.from_u64(idx),
+                .None => .Null,
+            },
+            .Key => match key {
+                .Some(k) => .Str { value: k.clone() },
+                .None => .Null,
+            },
+            .None => .Null,
+        },
+        .Reduce { .. } => .Null,
+    }
+}
+
+/// Steps one `PathSeg` on `cur` (object key or array index), returning `.Some(child)` or `.None`.
+priv fn step_path_seg(cur: std.json.Value, seg: PathSeg) -> Option<std.json.Value> {
+    match cur {
+        .Object { .. } => match seg {
+            .Field { key } => match cur.get_view(key) {
+                .Some(v) => .Some(v.to_owned()),
+                .None => .None,
+            },
+            .FieldOrIndex { key, .. } => match cur.get_view(key) {
+                .Some(v) => .Some(v.to_owned()),
+                .None => .None,
+            },
+        },
+        .List { .. } => match seg {
+            .FieldOrIndex { idx, .. } => match cur.at_view(idx) {
+                .Some(v) => .Some(v.to_owned()),
+                .None => .None,
+            },
+            .Field { .. } => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// Steps one raw string segment on `cur` (object key or parsed array index).
+priv fn step_str_seg(cur: std.json.Value, seg: str) -> Option<std.json.Value> {
+    match cur {
+        .Object { .. } => match cur.get_view(seg) {
+            .Some(v) => .Some(v.to_owned()),
+            .None => .None,
+        },
+        .List { .. } => match parse_array_index(seg) {
+            .Some(idx) => match cur.at_view(idx) {
+                .Some(v) => .Some(v.to_owned()),
+                .None => .None,
+            },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// Walks a slice of pre-compiled `PathSeg`s starting from `start_val`.
+priv fn traverse_compiled_segs(
+    c: CompiledLogic,
+    seg_start: u64,
+    seg_len: u64,
+    start_val: std.json.Value,
+) -> Option<std.json.Value> {
+    if seg_len == 0u64 {
+        return .Some(start_val.clone())
+    }
+    let cur: std.json.Value = start_val.clone()
+    for i in 0u64..seg_len {
+        match step_path_seg(cur, c.segments[seg_start + i]) {
+            .Some(next) => cur = move next,
+            .None => return .None,
+        }
+    }
+    .Some(cur)
+}
+
+/// Walks a dot-separated path string on `start_val` (empty string returns `start_val`).
+pub fn traverse_dotted_path(start_val: std.json.Value, path: str) -> Option<std.json.Value> {
+    if path.len() == 0u64 {
+        return .Some(start_val.clone())
+    }
+    if !path.contains(".") {
+        return step_str_seg(start_val, path)
+    }
+    let parts: Vec<str> = path.split(".")
+    let cur: std.json.Value = start_val.clone()
+    for part in move parts {
+        match step_str_seg(cur, part) {
+            .Some(next) => cur = move next,
+            .None => return .None,
+        }
+    }
+    .Some(cur)
+}
+
+/// Walks a computed `var` path: prefers a literal dotted key in the top object first
+/// (matching `datalogic-rs` `literal-arguments.json`), falling back to dot-split traversal.
+priv fn traverse_computed_var_path(start_val: std.json.Value, path: str) -> Option<std.json.Value> {
+    if path.len() == 0u64 {
+        return .Some(start_val.clone())
+    }
+    match step_str_seg(start_val, path) {
+        .Some(v) => return .Some(v),
+        .None => (),
+    }
+    traverse_dotted_path(start_val, path)
+}
+
+/// Evaluates a single AST node inside the active engine, scope stack, and context.
+pub fn eval_node(
+    e: Engine,
+    c: CompiledLogic,
+    id: u64,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    if depth > ctx.limits.max_depth {
+        fail LogicError.MaxDepthExceeded { limit: ctx.limits.max_depth }
+    }
+    ctx.charge(1u64)?
+    if id >= c.nodes.len() {
+        return .Null
+    }
+    match c.nodes[id] {
+        .Literal { value } => value.clone(),
+        .ArrayExpr { start, len } => {
+            ctx.check_output(len)?
+            let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(len)
+            for i in 0u64..len {
+                let v: std.json.Value = eval_node(e, c, c.children[start + i], root, mut frames, mut ctx, depth + 1u64)?
+                out.push(move v)
+            }
+            value_list_from_vec(move out)
+        },
+        .ObjectExpr { key_start, child_start, len } => {
+            ctx.check_output(len)?
+            let ob: std.json.ObjectBuilder = std.json.object()
+            for i in 0u64..len {
+                let k: str = c.obj_keys[key_start + i].clone()
+                let v: std.json.Value = eval_node(e, c, c.children[child_start + i], root, mut frames, mut ctx, depth + 1u64)?
+                ob.push(k, v)
+            }
+            ob.finish()
+        },
+        .VarLit { seg_start, seg_len, raw_path, default_node, is_val, scope_level, meta } => {
+            eval_var_lit(e, c, seg_start, seg_len, raw_path, default_node, is_val, scope_level, meta, root, mut frames, mut ctx, depth)?
+        },
+        .Op { op, arg_start, arg_len, single_literal_array } => {
+            eval_builtin_op(e, c, op, arg_start, arg_len, single_literal_array, root, mut frames, mut ctx, depth)?
+        },
+        .Custom { name, arg_start, arg_len } => {
+            eval_custom_op(e, c, name, arg_start, arg_len, root, mut frames, mut ctx, depth)?
+        },
+    }
+}
+
+priv fn eval_var_lit(
+    e: Engine,
+    c: CompiledLogic,
+    seg_start: u64,
+    seg_len: u64,
+    raw_path: str,
+    default_node: Option<u64>,
+    is_val: bool,
+    scope_level: u64,
+    meta: MetaHint,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    let _ = is_val
+    if !(meta is .None) {
+        return resolve_metadata(frames, scope_level, meta)
+    }
+    // Fast path: root scope (`frames` empty, `scope_level == 0`) borrows `root` directly
+    if frames.is_empty() && scope_level == 0u64 {
+        let resolved: Option<std.json.Value> = if seg_len == 0u64 {
+            .Some(root.clone())
+        } else {
+            traverse_compiled_segs(c, seg_start, seg_len, root)
+        }
+        return match resolved {
+            .Some(v) => v,
+            .None => resolve_var_miss(e, c, default_node, raw_path, root, mut frames, mut ctx, depth)?,
+        }
+    }
+    // Fast path: reduce frame `current` / `accumulator` lookup at scope_level 0
+    let d: u64 = frames.len()
+    if scope_level == 0u64 && d > 0u64 && seg_len > 0u64 {
+        match frames[d - 1u64] {
+            .Reduce { current, accumulator } => {
+                let first_k: str = match c.segments[seg_start] {
+                    .Field { key } => key.clone(),
+                    .FieldOrIndex { key, .. } => key.clone(),
+                }
+                if first_k == "current" {
+                    let hit: Option<std.json.Value> = traverse_compiled_segs(c, seg_start + 1u64, seg_len - 1u64, current)
+                    return match hit {
+                        .Some(v) => v,
+                        .None => resolve_var_miss(e, c, default_node, raw_path, root, mut frames, mut ctx, depth)?,
+                    }
+                }
+                if first_k == "accumulator" {
+                    let hit: Option<std.json.Value> = traverse_compiled_segs(c, seg_start + 1u64, seg_len - 1u64, accumulator)
+                    return match hit {
+                        .Some(v) => v,
+                        .None => resolve_var_miss(e, c, default_node, raw_path, root, mut frames, mut ctx, depth)?,
+                    }
+                }
+            },
+            .Data { .. } => (),
+        }
+    }
+    let scope_val: std.json.Value = scope_value_at_level(root, frames, scope_level)
+    let resolved: Option<std.json.Value> = if seg_len == 0u64 {
+        .Some(scope_val)
+    } else {
+        traverse_compiled_segs(c, seg_start, seg_len, scope_val)
+    }
+    match resolved {
+        .Some(v) => v,
+        .None => resolve_var_miss(e, c, default_node, raw_path, root, mut frames, mut ctx, depth)?,
+    }
+}
+
+priv fn resolve_var_miss(
+    e: Engine,
+    c: CompiledLogic,
+    default_node: Option<u64>,
+    raw_path: str,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    match default_node {
+        .Some(def_id) => eval_node(e, c, def_id, root, mut frames, mut ctx, depth + 1u64)?,
+        .None => match ctx.config.missing_var {
+            .ReturnNull => .Null,
+            .Error => fail LogicError.VariableNotFound { path: raw_path.clone() },
+        },
+    }
+}
+
+priv fn eval_custom_op(
+    e: Engine,
+    c: CompiledLogic,
+    name: str,
+    arg_start: u64,
+    arg_len: u64,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    let args: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(arg_len)
+    for i in 0u64..arg_len {
+        let v: std.json.Value = eval_node(e, c, c.children[arg_start + i], root, mut frames, mut ctx, depth + 1u64)?
+        args.push(move v)
+    }
+    let scope_data: std.json.Value = current_scope_value(root, frames)
+    match e.lookup_op(name) {
+        .Some(handler) => {
+            let res: Result<std.json.Value, LogicError> = handler(args, scope_data)
+            match res {
+                .Ok(v) => return v.clone(),
+                .Err(err) => fail err.clone(),
+            }
+        },
+        .None => (),
+    }
+    match CustomOps.call_op(name, args, scope_data)? {
+        .Some(v) => v,
+        .None => fail LogicError.UnknownOperator { name: name.clone() },
+    }
+}
+
+priv fn eval_builtin_op(
+    e: Engine,
+    c: CompiledLogic,
+    op: OpKind,
+    arg_start: u64,
+    arg_len: u64,
+    single_literal_array: bool,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    match op {
+        .Var => eval_dynamic_var(e, c, arg_start, arg_len, root, mut frames, mut ctx, depth)?,
+        .Val => eval_dynamic_val(e, c, arg_start, arg_len, root, mut frames, mut ctx, depth)?,
+        .Exists => eval_exists(e, c, arg_start, arg_len, root, mut frames, mut ctx, depth)?,
+        .Missing => eval_missing(e, c, arg_start, arg_len, root, mut frames, mut ctx, depth)?,
+        .MissingSome => eval_missing_some(e, c, arg_start, arg_len, root, mut frames, mut ctx, depth)?,
+
+        .If => eval_if(e, c, arg_start, arg_len, root, mut frames, mut ctx, depth)?,
+        .And => eval_and_or(e, c, arg_start, arg_len, false, root, mut frames, mut ctx, depth)?,
+        .Or => eval_and_or(e, c, arg_start, arg_len, true, root, mut frames, mut ctx, depth)?,
+        .Coalesce => eval_coalesce(e, c, arg_start, arg_len, root, mut frames, mut ctx, depth)?,
+        .Not => {
+            if arg_len == 0u64 { return .Bool { value: true } }
+            let v: std.json.Value = eval_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64)?
+            .Bool { value: !is_truthy_with(v, ctx.config.truthiness) }
+        },
+        .BoolCast => {
+            if arg_len == 0u64 { return .Bool { value: false } }
+            let v: std.json.Value = eval_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64)?
+            .Bool { value: is_truthy_with(v, ctx.config.truthiness) }
+        },
+
+        .Eq => eval_equals(e, c, arg_start, arg_len, false, root, mut frames, mut ctx, depth)?,
+        .StrictEq => eval_equals(e, c, arg_start, arg_len, true, root, mut frames, mut ctx, depth)?,
+        .Ne => eval_not_equals(e, c, arg_start, arg_len, false, root, mut frames, mut ctx, depth)?,
+        .StrictNe => eval_not_equals(e, c, arg_start, arg_len, true, root, mut frames, mut ctx, depth)?,
+        .Gt | .Ge | .Lt | .Le => eval_ordered(e, c, op, arg_start, arg_len, root, mut frames, mut ctx, depth)?,
+
+        .Add => eval_add(e, c, arg_start, arg_len, single_literal_array, root, mut frames, mut ctx, depth)?,
+        .Sub => eval_sub(e, c, arg_start, arg_len, single_literal_array, root, mut frames, mut ctx, depth)?,
+        .Mul => eval_mul(e, c, arg_start, arg_len, single_literal_array, root, mut frames, mut ctx, depth)?,
+        .Div => eval_div_mod(e, c, false, arg_start, arg_len, single_literal_array, root, mut frames, mut ctx, depth)?,
+        .Mod => eval_div_mod(e, c, true, arg_start, arg_len, single_literal_array, root, mut frames, mut ctx, depth)?,
+        .Min => eval_extremum(e, c, false, arg_start, arg_len, single_literal_array, root, mut frames, mut ctx, depth)?,
+        .Max => eval_extremum(e, c, true, arg_start, arg_len, single_literal_array, root, mut frames, mut ctx, depth)?,
+
+        .Map => eval_map(e, c, arg_start, arg_len, root, mut frames, mut ctx, depth)?,
+        .Filter => eval_filter(e, c, arg_start, arg_len, root, mut frames, mut ctx, depth)?,
+        .Reduce => eval_reduce(e, c, arg_start, arg_len, root, mut frames, mut ctx, depth)?,
+        .All => eval_quantifier(e, c, .All, arg_start, arg_len, root, mut frames, mut ctx, depth)?,
+        .None => eval_quantifier(e, c, .None, arg_start, arg_len, root, mut frames, mut ctx, depth)?,
+        .Some => eval_quantifier(e, c, .Some, arg_start, arg_len, root, mut frames, mut ctx, depth)?,
+        .Merge => eval_merge(e, c, arg_start, arg_len, root, mut frames, mut ctx, depth)?,
+        .In => eval_in(e, c, arg_start, arg_len, root, mut frames, mut ctx, depth)?,
+
+        .Cat => eval_cat(e, c, arg_start, arg_len, root, mut frames, mut ctx, depth)?,
+        .Substr => eval_substr_op(e, c, arg_start, arg_len, root, mut frames, mut ctx, depth)?,
+
+        .Log => {
+            let v: std.json.Value = if arg_len == 0u64 {
+                .Null
+            } else {
+                eval_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64)?
+            }
+            ctx.push_log(v)?
+            v
+        },
+        .Type => {
+            let v: std.json.Value = if arg_len == 0u64 {
+                .Null
+            } else {
+                eval_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64)?
+            }
+            .Str { value: value_type_name(v) }
+        },
+    }
+}
+
+// --- Dynamic `var`, `val`, `exists`, `missing`, `missing_some` ---
+
+priv fn eval_dynamic_var(
+    e: Engine,
+    c: CompiledLogic,
+    arg_start: u64,
+    arg_len: u64,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    if arg_len == 0u64 {
+        return current_scope_value(root, frames)
+    }
+    let path_val: std.json.Value = eval_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64)?
+    let default_node: Option<u64> = if arg_len >= 2u64 { .Some(c.children[arg_start + 1u64]) } else { .None }
+    let scope_val: std.json.Value = current_scope_value(root, frames)
+    match path_val {
+        .Null => scope_val,
+        .Str { value } => {
+            if value.len() == 0u64 {
+                return scope_val
+            }
+            match traverse_computed_var_path(scope_val, value) {
+                .Some(v) => v,
+                .None => resolve_var_miss(e, c, default_node, value, root, mut frames, mut ctx, depth)?,
+            }
+        },
+        .Number { value } => {
+            match traverse_dotted_path(scope_val, value.text) {
+                .Some(v) => v,
+                .None => resolve_var_miss(e, c, default_node, value.text, root, mut frames, mut ctx, depth)?,
+            }
+        },
+        .List { items } => {
+            if items.len() == 0u64 {
+                return scope_val
+            }
+            let cur: std.json.Value = scope_val
+            let path_label: str = ""
+            for i in 0u64..items.len() {
+                let seg_str: str = value_to_string(items.get(i))
+                if i > 0u64 { path_label.push(".") }
+                path_label.push(seg_str)
+                match step_str_seg(cur, seg_str) {
+                    .Some(next) => cur = move next,
+                    .None => return resolve_var_miss(e, c, default_node, path_label, root, mut frames, mut ctx, depth)?,
+                }
+            }
+            cur
+        },
+        _ => resolve_var_miss(e, c, default_node, path_val.encode(), root, mut frames, mut ctx, depth)?,
+    }
+}
+
+priv fn eval_dynamic_val(
+    e: Engine,
+    c: CompiledLogic,
+    arg_start: u64,
+    arg_len: u64,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    if arg_len == 0u64 {
+        return current_scope_value(root, frames)
+    }
+    let first: std.json.Value = eval_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64)?
+    if arg_len == 1u64 {
+        match first {
+            .Null => return current_scope_value(root, frames),
+            .Str { value } => {
+                let scope_val: std.json.Value = current_scope_value(root, frames)
+                return match traverse_dotted_path(scope_val, value) {
+                    .Some(v) => v,
+                    .None => resolve_var_miss(e, c, .None, value, root, mut frames, mut ctx, depth)?,
+                }
+            },
+            .Number { value } => {
+                let scope_val: std.json.Value = current_scope_value(root, frames)
+                return match step_str_seg(scope_val, value.text) {
+                    .Some(v) => v,
+                    .None => resolve_var_miss(e, c, .None, value.text, root, mut frames, mut ctx, depth)?,
+                }
+            },
+            .List { items } => {
+                if items.len() == 0u64 {
+                    return current_scope_value(root, frames)
+                }
+                let cur: std.json.Value = current_scope_value(root, frames)
+                let label: str = ""
+                for i in 0u64..items.len() {
+                    let s: str = value_to_string(items.get(i))
+                    if i > 0u64 { label.push(".") }
+                    label.push(s)
+                    match step_str_seg(cur, s) {
+                        .Some(next) => cur = move next,
+                        .None => return resolve_var_miss(e, c, .None, label, root, mut frames, mut ctx, depth)?,
+                    }
+                }
+                return cur
+            },
+            _ => return resolve_var_miss(e, c, .None, first.encode(), root, mut frames, mut ctx, depth)?,
+        }
+    }
+
+    // Multi-arg `val`: check if `first` is a `[level]` marker
+    let start_arg: u64 = 0u64
+    let base_val: std.json.Value = current_scope_value(root, frames)
+    match first {
+        .List { items } => {
+            if items.len() == 1u64 {
+                match value_number_i64(items.get(0u64)) {
+                    .Some(lv) => {
+                        if lv < 0i64 {
+                            fail LogicError.InvalidContextLevel { level: lv }
+                        }
+                        let ulv: u64 = lv.to_u64()
+                        if arg_len == 2u64 && (ulv % 2u64) == 1u64 {
+                            let second: std.json.Value = eval_node(e, c, c.children[arg_start + 1u64], root, mut frames, mut ctx, depth + 1u64)?
+                            match second {
+                                .Str { value: ms } => {
+                                    if ms == "index" { return resolve_metadata(frames, ulv, .Index) }
+                                    if ms == "key" { return resolve_metadata(frames, ulv, .Key) }
+                                    let scoped: std.json.Value = scope_value_at_level(root, frames, ulv)
+                                    return match traverse_dotted_path(scoped, ms) {
+                                        .Some(v) => v,
+                                        .None => resolve_var_miss(e, c, .None, ms, root, mut frames, mut ctx, depth)?,
+                                    }
+                                },
+                                _ => {
+                                    let scoped: std.json.Value = scope_value_at_level(root, frames, ulv)
+                                    let s: str = value_to_string(second)
+                                    return match step_str_seg(scoped, s) {
+                                        .Some(v) => v,
+                                        .None => resolve_var_miss(e, c, .None, s, root, mut frames, mut ctx, depth)?,
+                                    }
+                                },
+                            }
+                        }
+                        base_val = scope_value_at_level(root, frames, ulv)
+                        start_arg = 1u64
+                    },
+                    .None => (),
+                }
+            }
+        },
+        _ => (),
+    }
+
+    let cur: std.json.Value = base_val
+    let label: str = ""
+    if start_arg == 0u64 {
+        let s0: str = value_to_string(first)
+        label.push(s0)
+        match step_str_seg(cur, s0) {
+            .Some(next) => cur = move next,
+            .None => return resolve_var_miss(e, c, .None, label, root, mut frames, mut ctx, depth)?,
+        }
+        start_arg = 1u64
+    }
+    for i in start_arg..arg_len {
+        let seg_val: std.json.Value = eval_node(e, c, c.children[arg_start + i], root, mut frames, mut ctx, depth + 1u64)?
+        let s: str = value_to_string(seg_val)
+        if label.len() > 0u64 { label.push(".") }
+        label.push(s)
+        match step_str_seg(cur, s) {
+            .Some(next) => cur = move next,
+            .None => return resolve_var_miss(e, c, .None, label, root, mut frames, mut ctx, depth)?,
+        }
+    }
+    cur
+}
+
+priv fn eval_exists(
+    e: Engine,
+    c: CompiledLogic,
+    arg_start: u64,
+    arg_len: u64,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    if arg_len == 0u64 {
+        return .Bool { value: false }
+    }
+    let scope_val: std.json.Value = current_scope_value(root, frames)
+    let first: std.json.Value = eval_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64)?
+    if arg_len == 1u64 {
+        match first {
+            .Str { value } => {
+                let ok: bool = match scope_val {
+                    .Object { .. } => scope_val.get_view(value).is_some(),
+                    _ => false,
+                }
+                return .Bool { value: ok }
+            },
+            .List { items } => {
+                if items.len() == 0u64 {
+                    return .Bool { value: false }
+                }
+                let cur: std.json.Value = scope_val
+                for i in 0u64..items.len() {
+                    match items.get(i) {
+                        .Str { value: key } => {
+                            let next_opt: Option<std.json.Value> = match cur {
+                                .Object { .. } => match cur.get_view(key) {
+                                    .Some(v) => .Some(v.to_owned()),
+                                    .None => .None,
+                                },
+                                _ => .None,
+                            }
+                            match next_opt {
+                                .Some(next) => cur = move next,
+                                .None => return .Bool { value: false },
+                            }
+                        },
+                        _ => return .Bool { value: false },
+                    }
+                }
+                return .Bool { value: true }
+            },
+            _ => return .Bool { value: false },
+        }
+    }
+    // Multi-arg `exists`: each arg must evaluate to a string key segment
+    let cur: std.json.Value = scope_val
+    match first {
+        .Str { value: k0 } => {
+            let n0: Option<std.json.Value> = match cur {
+                .Object { .. } => match cur.get_view(k0) {
+                    .Some(v) => .Some(v.to_owned()),
+                    .None => .None,
+                },
+                _ => .None,
+            }
+            match n0 {
+                .Some(nv) => cur = move nv,
+                .None => return .Bool { value: false },
+            }
+        },
+        _ => return .Bool { value: false },
+    }
+    for i in 1u64..arg_len {
+        let av: std.json.Value = eval_node(e, c, c.children[arg_start + i], root, mut frames, mut ctx, depth + 1u64)?
+        match av {
+            .Str { value: k } => {
+                let nk: Option<std.json.Value> = match cur {
+                    .Object { .. } => match cur.get_view(k) {
+                        .Some(v) => .Some(v.to_owned()),
+                        .None => .None,
+                    },
+                    _ => .None,
+                }
+                match nk {
+                    .Some(nv) => cur = move nv,
+                    .None => return .Bool { value: false },
+                }
+            },
+            _ => return .Bool { value: false },
+        }
+    }
+    .Bool { value: true }
+}
+
+priv fn eval_missing(
+    e: Engine,
+    c: CompiledLogic,
+    arg_start: u64,
+    arg_len: u64,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    let scope_val: std.json.Value = current_scope_value(root, frames)
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0u64..arg_len {
+        let av: std.json.Value = eval_node(e, c, c.children[arg_start + i], root, mut frames, mut ctx, depth + 1u64)?
+        match av {
+            .Str { value: path } => {
+                if traverse_dotted_path(scope_val, path).is_none() {
+                    ctx.check_output(out.len() + 1u64)?
+                    out.push(.Str { value: path.clone() })
+                }
+            },
+            .List { items } => {
+                ctx.charge(items.len())?
+                for j in 0u64..items.len() {
+                    match items.get(j) {
+                        .Str { value: path } => {
+                            if traverse_dotted_path(scope_val, path).is_none() {
+                                ctx.check_output(out.len() + 1u64)?
+                                out.push(.Str { value: path.clone() })
+                            }
+                        },
+                        _ => (),
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    value_list_from_vec(move out)
+}
+
+priv fn eval_missing_some(
+    e: Engine,
+    c: CompiledLogic,
+    arg_start: u64,
+    arg_len: u64,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    if arg_len < 2u64 {
+        fail LogicError.InvalidArguments { op: "missing_some", message: "expected 2 arguments" }
+    }
+    let min_val: std.json.Value = eval_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64)?
+    let keys_val: std.json.Value = eval_node(e, c, c.children[arg_start + 1u64], root, mut frames, mut ctx, depth + 1u64)?
+    let min_req: u64 = match min_val {
+        .Number { value } => match parse_exact_i64(value.text) {
+            .Some(i) => if i <= 0i64 { 0u64 } else { i.to_u64() },
+            .None => match number_text_to_f64(value.text) {
+                .Some(f) => {
+                    let ceiled: f64 = std.f64.ceil(f)
+                    if ceiled <= 0.0f64 { 0u64 } else { ceiled.to_u64() }
+                },
+                .None => 1u64,
+            },
+        },
+        _ => 1u64,
+    }
+    if min_req == 0u64 {
+        return value_list_from_vec(Vec.new<std.json.Value>())
+    }
+    let scope_val: std.json.Value = current_scope_value(root, frames)
+    let missing: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    let present: u64 = 0u64
+    match keys_val {
+        .List { items } => {
+            ctx.charge(items.len())?
+            for i in 0u64..items.len() {
+                match items.get(i) {
+                    .Str { value: path } => {
+                        if traverse_dotted_path(scope_val, path).is_some() {
+                            present += 1u64
+                            if present >= min_req {
+                                return value_list_from_vec(Vec.new<std.json.Value>())
+                            }
+                        } else {
+                            ctx.check_output(missing.len() + 1u64)?
+                            missing.push(.Str { value: path.clone() })
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    if present >= min_req {
+        value_list_from_vec(Vec.new<std.json.Value>())
+    } else {
+        value_list_from_vec(move missing)
+    }
+}
+
+// --- Logic & Control Flow ---
+
+priv fn eval_if(
+    e: Engine,
+    c: CompiledLogic,
+    arg_start: u64,
+    arg_len: u64,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    if arg_len == 0u64 {
+        return .Null
+    }
+    let i: u64 = 0u64
+    while i < arg_len {
+        if i + 1u64 == arg_len {
+            return eval_node(e, c, c.children[arg_start + i], root, mut frames, mut ctx, depth + 1u64)?
+        }
+        let cond: std.json.Value = eval_node(e, c, c.children[arg_start + i], root, mut frames, mut ctx, depth + 1u64)?
+        if is_truthy_with(cond, ctx.config.truthiness) {
+            return eval_node(e, c, c.children[arg_start + i + 1u64], root, mut frames, mut ctx, depth + 1u64)?
+        }
+        i += 2u64
+    }
+    .Null
+}
+
+priv fn eval_and_or(
+    e: Engine,
+    c: CompiledLogic,
+    arg_start: u64,
+    arg_len: u64,
+    stop_on_truthy: bool,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    if arg_len == 0u64 {
+        return .Null
+    }
+    let last: u64 = arg_len - 1u64
+    for i in 0u64..last {
+        let v: std.json.Value = eval_node(e, c, c.children[arg_start + i], root, mut frames, mut ctx, depth + 1u64)?
+        if is_truthy_with(v, ctx.config.truthiness) == stop_on_truthy {
+            return v
+        }
+    }
+    eval_node(e, c, c.children[arg_start + last], root, mut frames, mut ctx, depth + 1u64)?
+}
+
+priv fn eval_coalesce(
+    e: Engine,
+    c: CompiledLogic,
+    arg_start: u64,
+    arg_len: u64,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    for i in 0u64..arg_len {
+        let v: std.json.Value = eval_node(e, c, c.children[arg_start + i], root, mut frames, mut ctx, depth + 1u64)?
+        if !v.is_null() {
+            return v
+        }
+    }
+    .Null
+}
+
+// --- Comparison ---
+
+priv fn eval_equals(
+    e: Engine,
+    c: CompiledLogic,
+    arg_start: u64,
+    arg_len: u64,
+    strict: bool,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    let op_name: str = if strict { "===" } else { "==" }
+    if arg_len < 2u64 {
+        fail LogicError.InvalidArguments { op: op_name, message: "expected at least 2 arguments" }
+    }
+    let first: std.json.Value = eval_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64)?
+    for i in 1u64..arg_len {
+        let cur: std.json.Value = eval_node(e, c, c.children[arg_start + i], root, mut frames, mut ctx, depth + 1u64)?
+        let eq: bool = if strict {
+            strict_eq(first, cur, ctx.limits.max_depth)?
+        } else {
+            loose_eq(first, cur, ctx.config, ctx.limits.max_depth)?
+        }
+        if !eq {
+            return .Bool { value: false }
+        }
+    }
+    .Bool { value: true }
+}
+
+priv fn eval_not_equals(
+    e: Engine,
+    c: CompiledLogic,
+    arg_start: u64,
+    arg_len: u64,
+    strict: bool,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    let op_name: str = if strict { "!==" } else { "!=" }
+    if arg_len < 2u64 {
+        fail LogicError.InvalidArguments { op: op_name, message: "expected at least 2 arguments" }
+    }
+    let a: std.json.Value = eval_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64)?
+    let b: std.json.Value = eval_node(e, c, c.children[arg_start + 1u64], root, mut frames, mut ctx, depth + 1u64)?
+    let eq: bool = if strict {
+        strict_eq(a, b, ctx.limits.max_depth)?
+    } else {
+        loose_eq(a, b, ctx.config, ctx.limits.max_depth)?
+    }
+    .Bool { value: !eq }
+}
+
+priv fn eval_ordered(
+    e: Engine,
+    c: CompiledLogic,
+    op: OpKind,
+    arg_start: u64,
+    arg_len: u64,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    if arg_len < 2u64 {
+        fail LogicError.InvalidArguments { op: op.name(), message: "expected at least 2 arguments" }
+    }
+    let prev: std.json.Value = eval_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64)?
+    for i in 1u64..arg_len {
+        let cur: std.json.Value = eval_node(e, c, c.children[arg_start + i], root, mut frames, mut ctx, depth + 1u64)?
+        if !compare_ordered(prev, cur, op, ctx.config)? {
+            return .Bool { value: false }
+        }
+        prev = move cur
+    }
+    .Bool { value: true }
+}
+
+// --- Arithmetic & Extremum ---
+
+priv fn add_step(
+    mut all_int: bool,
+    mut int_acc: i64,
+    mut flt_acc: f64,
+    v: std.json.Value,
+    config: EvalConfig,
+) -> bool fails { LogicError } {
+    if all_int {
+        match coerce_to_i64(v) {
+            .Some(iv) => {
+                let sum_opt: Option<i64> = try { .Some(std.i64.checked_add(int_acc, iv)?) } catch { std.Overflow { .. } => .None }
+                match sum_opt {
+                    .Some(s) => { int_acc = s; return false },
+                    .None => {
+                        all_int = false
+                        flt_acc = int_acc.to_f64() + iv.to_f64()
+                        return false
+                    },
+                }
+            },
+            .None => (),
+        }
+    }
+    match coerce_to_f64(v) {
+        .Some(fv) => {
+            if all_int {
+                all_int = false
+                flt_acc = int_acc.to_f64() + fv
+            } else {
+                flt_acc = flt_acc + fv
+            }
+            false
+        },
+        .None => match config.nan_handling {
+            .ThrowError => fail LogicError.NaN { op: "+" },
+            .IgnoreValue | .CoerceToZero => false,
+            .ReturnNull => true,
+        },
+    }
+}
+
+priv fn mul_step(
+    mut all_int: bool,
+    mut int_acc: i64,
+    mut flt_acc: f64,
+    v: std.json.Value,
+    config: EvalConfig,
+) -> bool fails { LogicError } {
+    if all_int {
+        match coerce_to_i64(v) {
+            .Some(iv) => {
+                let prod_opt: Option<i64> = try { .Some(std.i64.checked_mul(int_acc, iv)?) } catch { std.Overflow { .. } => .None }
+                match prod_opt {
+                    .Some(p) => { int_acc = p; return false },
+                    .None => {
+                        all_int = false
+                        flt_acc = int_acc.to_f64() * iv.to_f64()
+                        return false
+                    },
+                }
+            },
+            .None => (),
+        }
+    }
+    match coerce_to_f64(v) {
+        .Some(fv) => {
+            if all_int {
+                all_int = false
+                flt_acc = int_acc.to_f64() * fv
+            } else {
+                flt_acc = flt_acc * fv
+            }
+            false
+        },
+        .None => match config.nan_handling {
+            .ThrowError => fail LogicError.NaN { op: "*" },
+            .IgnoreValue => false,
+            .CoerceToZero => {
+                if all_int { int_acc = 0i64 } else { flt_acc = 0.0f64 }
+                false
+            },
+            .ReturnNull => true,
+        },
+    }
+}
+
+priv fn eval_add(
+    e: Engine,
+    c: CompiledLogic,
+    arg_start: u64,
+    arg_len: u64,
+    single_literal_array: bool,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    if arg_len == 0u64 {
+        return std.json.Value.from_i64(0i64)
+    }
+    if arg_len == 1u64 {
+        if single_literal_array {
+            match ctx.config.nan_handling {
+                .ThrowError => fail LogicError.NaN { op: "+" },
+                .IgnoreValue | .CoerceToZero => return std.json.Value.from_i64(0i64),
+                .ReturnNull => return .Null,
+            }
+        }
+        let v: std.json.Value = eval_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64)?
+        match v {
+            .List { items } => {
+                ctx.charge(items.len())?
+                let all_int: bool = true
+                let int_acc: i64 = 0i64
+                let flt_acc: f64 = 0.0f64
+                for i in 0u64..items.len() {
+                    if add_step(mut all_int, mut int_acc, mut flt_acc, items.get(i), ctx.config)? {
+                        return .Null
+                    }
+                }
+                return if all_int { std.json.Value.from_i64(int_acc) } else { value_from_f64_clean(flt_acc) }
+            },
+            _ => {
+                match coerce_to_i64(v) {
+                    .Some(iv) => return std.json.Value.from_i64(iv),
+                    .None => (),
+                }
+                match coerce_to_f64(v) {
+                    .Some(fv) => return value_from_f64_clean(fv),
+                    .None => match ctx.config.nan_handling {
+                        .ThrowError => fail LogicError.NaN { op: "+" },
+                        .IgnoreValue | .CoerceToZero => return std.json.Value.from_i64(0i64),
+                        .ReturnNull => return .Null,
+                    },
+                }
+            },
+        }
+    }
+    let all_int: bool = true
+    let int_acc: i64 = 0i64
+    let flt_acc: f64 = 0.0f64
+    for i in 0u64..arg_len {
+        let v: std.json.Value = eval_node(e, c, c.children[arg_start + i], root, mut frames, mut ctx, depth + 1u64)?
+        if add_step(mut all_int, mut int_acc, mut flt_acc, v, ctx.config)? {
+            return .Null
+        }
+    }
+    if all_int { std.json.Value.from_i64(int_acc) } else { value_from_f64_clean(flt_acc) }
+}
+
+priv fn eval_mul(
+    e: Engine,
+    c: CompiledLogic,
+    arg_start: u64,
+    arg_len: u64,
+    single_literal_array: bool,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    if arg_len == 0u64 {
+        return std.json.Value.from_i64(1i64)
+    }
+    if arg_len == 1u64 {
+        if single_literal_array {
+            match ctx.config.nan_handling {
+                .ThrowError => fail LogicError.NaN { op: "*" },
+                .IgnoreValue => return std.json.Value.from_i64(1i64),
+                .CoerceToZero => return std.json.Value.from_i64(0i64),
+                .ReturnNull => return .Null,
+            }
+        }
+        let v: std.json.Value = eval_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64)?
+        match v {
+            .List { items } => {
+                ctx.charge(items.len())?
+                let all_int: bool = true
+                let int_acc: i64 = 1i64
+                let flt_acc: f64 = 1.0f64
+                for i in 0u64..items.len() {
+                    if mul_step(mut all_int, mut int_acc, mut flt_acc, items.get(i), ctx.config)? {
+                        return .Null
+                    }
+                }
+                return if all_int { std.json.Value.from_i64(int_acc) } else { value_from_f64_clean(flt_acc) }
+            },
+            _ => {
+                match coerce_to_i64(v) {
+                    .Some(iv) => return std.json.Value.from_i64(iv),
+                    .None => (),
+                }
+                match coerce_to_f64(v) {
+                    .Some(fv) => return value_from_f64_clean(fv),
+                    .None => match ctx.config.nan_handling {
+                        .ThrowError => fail LogicError.NaN { op: "*" },
+                        .IgnoreValue => return std.json.Value.from_i64(1i64),
+                        .CoerceToZero => return std.json.Value.from_i64(0i64),
+                        .ReturnNull => return .Null,
+                    },
+                }
+            },
+        }
+    }
+    let all_int: bool = true
+    let int_acc: i64 = 1i64
+    let flt_acc: f64 = 1.0f64
+    for i in 0u64..arg_len {
+        let v: std.json.Value = eval_node(e, c, c.children[arg_start + i], root, mut frames, mut ctx, depth + 1u64)?
+        if mul_step(mut all_int, mut int_acc, mut flt_acc, v, ctx.config)? {
+            return .Null
+        }
+    }
+    if all_int { std.json.Value.from_i64(int_acc) } else { value_from_f64_clean(flt_acc) }
+}
+
+priv fn sub_step(
+    mut all_int: bool,
+    mut int_acc: i64,
+    mut flt_acc: f64,
+    v: std.json.Value,
+    config: EvalConfig,
+) -> bool fails { LogicError } {
+    if all_int {
+        match coerce_to_i64(v) {
+            .Some(iv) => {
+                let diff_opt: Option<i64> = try { .Some(std.i64.checked_sub(int_acc, iv)?) } catch { std.Overflow { .. } => .None }
+                match diff_opt {
+                    .Some(d) => { int_acc = d; return false },
+                    .None => {
+                        all_int = false
+                        flt_acc = int_acc.to_f64() - iv.to_f64()
+                        return false
+                    },
+                }
+            },
+            .None => (),
+        }
+    }
+    match coerce_to_f64(v) {
+        .Some(fv) => {
+            if all_int {
+                all_int = false
+                flt_acc = int_acc.to_f64() - fv
+            } else {
+                flt_acc = flt_acc - fv
+            }
+            false
+        },
+        .None => match config.nan_handling {
+            .ThrowError => fail LogicError.NaN { op: "-" },
+            .IgnoreValue | .CoerceToZero => false,
+            .ReturnNull => true,
+        },
+    }
+}
+
+priv fn eval_sub(
+    e: Engine,
+    c: CompiledLogic,
+    arg_start: u64,
+    arg_len: u64,
+    single_literal_array: bool,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    if arg_len == 0u64 {
+        fail LogicError.InvalidArguments { op: "-", message: "expected at least 1 argument" }
+    }
+    if arg_len == 1u64 {
+        if single_literal_array {
+            match ctx.config.nan_handling {
+                .ThrowError => fail LogicError.NaN { op: "-" },
+                .IgnoreValue | .CoerceToZero => return std.json.Value.from_i64(0i64),
+                .ReturnNull => return .Null,
+            }
+        }
+        let v: std.json.Value = eval_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64)?
+        match v {
+            .List { items } => {
+                ctx.charge(items.len())?
+                if items.len() == 0u64 {
+                    fail LogicError.InvalidArguments { op: "-", message: "empty array" }
+                }
+                let first: std.json.Value = items.get(0u64)
+                let all_int: bool = true
+                let int_acc: i64 = 0i64
+                let flt_acc: f64 = 0.0f64
+                match coerce_to_i64(first) {
+                    .Some(iv) => int_acc = iv,
+                    .None => match coerce_to_f64(first) {
+                        .Some(fv) => { all_int = false; flt_acc = fv },
+                        .None => match ctx.config.nan_handling {
+                            .ThrowError => fail LogicError.NaN { op: "-" },
+                            .IgnoreValue | .CoerceToZero => (),
+                            .ReturnNull => return .Null,
+                        },
+                    },
+                }
+                for i in 1u64..items.len() {
+                    if sub_step(mut all_int, mut int_acc, mut flt_acc, items.get(i), ctx.config)? {
+                        return .Null
+                    }
+                }
+                return if all_int { std.json.Value.from_i64(int_acc) } else { value_from_f64_clean(flt_acc) }
+            },
+            _ => {
+                // Unary negation
+                match coerce_to_i64(v) {
+                    .Some(iv) => {
+                        if iv == std.i64.MIN {
+                            return value_from_f64_clean(0.0f64 - iv.to_f64())
+                        }
+                        return std.json.Value.from_i64(0i64 - iv)
+                    },
+                    .None => (),
+                }
+                match coerce_to_f64(v) {
+                    .Some(fv) => return value_from_f64_clean(0.0f64 - fv),
+                    .None => match ctx.config.nan_handling {
+                        .ThrowError => fail LogicError.NaN { op: "-" },
+                        .IgnoreValue | .CoerceToZero => return std.json.Value.from_i64(0i64),
+                        .ReturnNull => return .Null,
+                    },
+                }
+            },
+        }
+    }
+    let first: std.json.Value = eval_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64)?
+    let all_int: bool = true
+    let int_acc: i64 = 0i64
+    let flt_acc: f64 = 0.0f64
+    match coerce_to_i64(first) {
+        .Some(iv) => int_acc = iv,
+        .None => match coerce_to_f64(first) {
+            .Some(fv) => { all_int = false; flt_acc = fv },
+            .None => match ctx.config.nan_handling {
+                .ThrowError => fail LogicError.NaN { op: "-" },
+                .IgnoreValue | .CoerceToZero => (),
+                .ReturnNull => return .Null,
+            },
+        },
+    }
+    for i in 1u64..arg_len {
+        let v: std.json.Value = eval_node(e, c, c.children[arg_start + i], root, mut frames, mut ctx, depth + 1u64)?
+        if sub_step(mut all_int, mut int_acc, mut flt_acc, v, ctx.config)? {
+            return .Null
+        }
+    }
+    if all_int { std.json.Value.from_i64(int_acc) } else { value_from_f64_clean(flt_acc) }
+}
+
+priv fn apply_div_mod_pair(
+    a: std.json.Value,
+    b: std.json.Value,
+    is_mod: bool,
+    config: EvalConfig,
+) -> std.json.Value fails { LogicError } {
+    let op_name: str = if is_mod { "%" } else { "/" }
+    let ai: Option<i64> = coerce_to_i64(a)
+    let bi: Option<i64> = coerce_to_i64(b)
+    let af_opt: Option<f64> = coerce_to_f64(a)
+    let bf_opt: Option<f64> = coerce_to_f64(b)
+    match (af_opt, bf_opt) {
+        (.Some(af), .Some(bf)) => {
+            if bf == 0.0f64 {
+                match config.div_by_zero {
+                    .ThrowError => fail LogicError.DivisionByZero { op: op_name },
+                    .ReturnNull => return .Null,
+                    .ReturnSaturated => {
+                        if is_mod { fail LogicError.DivisionByZero { op: op_name } }
+                        let sat: f64 = if af > 0.0f64 { std.f64.MAX } else if af < 0.0f64 { std.f64.MIN } else { 0.0f64 }
+                        return value_from_f64_clean(sat)
+                    },
+                }
+            }
+            match (ai, bi) {
+                (.Some(x), .Some(y)) => {
+                    if y == 0i64 {
+                        fail LogicError.DivisionByZero { op: op_name }
+                    }
+                    if is_mod {
+                        if x == std.i64.MIN && y == -1i64 {
+                            return std.json.Value.from_i64(0i64)
+                        }
+                        return std.json.Value.from_i64(x % y)
+                    } else {
+                        if !(x == std.i64.MIN && y == -1i64) && (x % y) == 0i64 {
+                            return std.json.Value.from_i64(x / y)
+                        }
+                        return value_from_f64_clean(af / bf)
+                    }
+                },
+                _ => {
+                    if is_mod {
+                        let q: f64 = std.f64.trunc(af / bf)
+                        return value_from_f64_clean(af - q * bf)
+                    }
+                    return value_from_f64_clean(af / bf)
+                },
+            }
+        },
+        _ => match config.nan_handling {
+            .ReturnNull => .Null,
+            _ => fail LogicError.NaN { op: op_name },
+        },
+    }
+}
+
+priv fn eval_div_mod(
+    e: Engine,
+    c: CompiledLogic,
+    is_mod: bool,
+    arg_start: u64,
+    arg_len: u64,
+    single_literal_array: bool,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    let op_name: str = if is_mod { "%" } else { "/" }
+    if arg_len == 0u64 {
+        fail LogicError.InvalidArguments { op: op_name, message: "expected at least 1 argument" }
+    }
+    if arg_len == 1u64 {
+        if single_literal_array {
+            fail LogicError.InvalidArguments { op: op_name, message: "unexpected literal array" }
+        }
+        let v: std.json.Value = eval_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64)?
+        match v {
+            .List { items } => {
+                ctx.charge(items.len())?
+                if items.len() == 0u64 || (is_mod && items.len() < 2u64) {
+                    fail LogicError.InvalidArguments { op: op_name, message: "insufficient elements" }
+                }
+                let acc: std.json.Value = items.get(0u64).clone()
+                for i in 1u64..items.len() {
+                    acc = apply_div_mod_pair(acc, items.get(i), is_mod, ctx.config)?
+                }
+                return acc
+            },
+            _ => {
+                if is_mod {
+                    fail LogicError.InvalidArguments { op: "%", message: "expected at least 2 arguments" }
+                }
+                return apply_div_mod_pair(std.json.Value.from_i64(1i64), v, false, ctx.config)?
+            },
+        }
+    }
+    let acc: std.json.Value = eval_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64)?
+    for i in 1u64..arg_len {
+        let cur: std.json.Value = eval_node(e, c, c.children[arg_start + i], root, mut frames, mut ctx, depth + 1u64)?
+        acc = apply_div_mod_pair(acc, cur, is_mod, ctx.config)?
+    }
+    acc
+}
+
+priv fn eval_extremum(
+    e: Engine,
+    c: CompiledLogic,
+    is_max: bool,
+    arg_start: u64,
+    arg_len: u64,
+    single_literal_array: bool,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    let op_name: str = if is_max { "max" } else { "min" }
+    if arg_len == 0u64 {
+        fail LogicError.InvalidArguments { op: op_name, message: "expected at least 1 argument" }
+    }
+    if arg_len == 1u64 {
+        if single_literal_array {
+            fail LogicError.InvalidArguments { op: op_name, message: "single literal array argument is not allowed" }
+        }
+        let v: std.json.Value = eval_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64)?
+        match v {
+            .Number { .. } => return v,
+            .List { items } => {
+                ctx.charge(items.len())?
+                if items.len() == 0u64 {
+                    fail LogicError.InvalidArguments { op: op_name, message: "empty array" }
+                }
+                let best: std.json.Value = items.get(0u64).clone()
+                if !best.is_number() {
+                    fail LogicError.InvalidArguments { op: op_name, message: "expected numeric elements" }
+                }
+                for i in 1u64..items.len() {
+                    let cand: std.json.Value = items.get(i)
+                    if !cand.is_number() {
+                        fail LogicError.InvalidArguments { op: op_name, message: "expected numeric elements" }
+                    }
+                    let cmp_op: OpKind = if is_max { .Gt } else { .Lt }
+                    if compare_ordered(cand, best, cmp_op, ctx.config)? {
+                        best = cand.clone()
+                    }
+                }
+                return best
+            },
+            _ => fail LogicError.InvalidArguments { op: op_name, message: "expected number or array of numbers" },
+        }
+    }
+    let best: std.json.Value = eval_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64)?
+    if !best.is_number() {
+        fail LogicError.InvalidArguments { op: op_name, message: "expected numeric arguments" }
+    }
+    for i in 1u64..arg_len {
+        let cand: std.json.Value = eval_node(e, c, c.children[arg_start + i], root, mut frames, mut ctx, depth + 1u64)?
+        if !cand.is_number() {
+            fail LogicError.InvalidArguments { op: op_name, message: "expected numeric arguments" }
+        }
+        let cmp_op: OpKind = if is_max { .Gt } else { .Lt }
+        if compare_ordered(cand, best, cmp_op, ctx.config)? {
+            best = move cand
+        }
+    }
+    best
+}
+
+// --- Array & Membership Operators ---
+
+priv fn eval_map(
+    e: Engine,
+    c: CompiledLogic,
+    arg_start: u64,
+    arg_len: u64,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    if arg_len < 2u64 {
+        fail LogicError.InvalidArguments { op: "map", message: "expected 2 arguments" }
+    }
+    let src: std.json.Value = eval_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64)?
+    let body_id: u64 = c.children[arg_start + 1u64]
+    let saved_depth: u64 = frames.len()
+    defer {
+        frames.truncate(saved_depth)
+    }
+    match src {
+        .Null => value_list_from_vec(Vec.new<std.json.Value>()),
+        .List { items } => {
+            let n: u64 = items.len()
+            ctx.charge(n)?
+            ctx.check_output(n)?
+            let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(n)
+            for i in 0u64..n {
+                frames.push(.Data { value: items.get(i).clone(), index: .Some(i), key: .None })
+                let r: std.json.Value = eval_node(e, c, body_id, root, mut frames, mut ctx, depth + 1u64)?
+                frames.truncate(saved_depth)
+                out.push(move r)
+            }
+            value_list_from_vec(move out)
+        },
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            ctx.charge(n)?
+            ctx.check_output(n)?
+            let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(n)
+            for i in 0u64..n {
+                frames.push(.Data { value: values.get(i).clone(), index: .Some(i), key: .Some(keys.get(i).clone()) })
+                let r: std.json.Value = eval_node(e, c, body_id, root, mut frames, mut ctx, depth + 1u64)?
+                frames.truncate(saved_depth)
+                out.push(move r)
+            }
+            value_list_from_vec(move out)
+        },
+        _ => {
+            // Single scalar treated as 1-item collection (matches datalogic-rs)
+            ctx.check_output(1u64)?
+            frames.push(.Data { value: src, index: .Some(0u64), key: .None })
+            let r: std.json.Value = eval_node(e, c, body_id, root, mut frames, mut ctx, depth + 1u64)?
+            frames.truncate(saved_depth)
+            let out: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(1u64)
+            out.push(move r)
+            value_list_from_vec(move out)
+        },
+    }
+}
+
+priv fn eval_filter(
+    e: Engine,
+    c: CompiledLogic,
+    arg_start: u64,
+    arg_len: u64,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    if arg_len < 2u64 {
+        fail LogicError.InvalidArguments { op: "filter", message: "expected 2 arguments" }
+    }
+    let src: std.json.Value = eval_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64)?
+    let pred_id: u64 = c.children[arg_start + 1u64]
+    let saved_depth: u64 = frames.len()
+    defer {
+        frames.truncate(saved_depth)
+    }
+    match src {
+        .Null => value_list_from_vec(Vec.new<std.json.Value>()),
+        .List { items } => {
+            let n: u64 = items.len()
+            ctx.charge(n)?
+            let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+            for i in 0u64..n {
+                let item: std.json.Value = items.get(i).clone()
+                frames.push(.Data { value: item.clone(), index: .Some(i), key: .None })
+                let keep: std.json.Value = eval_node(e, c, pred_id, root, mut frames, mut ctx, depth + 1u64)?
+                frames.truncate(saved_depth)
+                if is_truthy_with(keep, ctx.config.truthiness) {
+                    ctx.check_output(out.len() + 1u64)?
+                    out.push(move item)
+                }
+            }
+            value_list_from_vec(move out)
+        },
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            ctx.charge(n)?
+            let ob: std.json.ObjectBuilder = std.json.object()
+            let kept: u64 = 0u64
+            for i in 0u64..n {
+                let k: str = keys.get(i).clone()
+                let v: std.json.Value = values.get(i).clone()
+                frames.push(.Data { value: v.clone(), index: .Some(i), key: .Some(k.clone()) })
+                let keep: std.json.Value = eval_node(e, c, pred_id, root, mut frames, mut ctx, depth + 1u64)?
+                frames.truncate(saved_depth)
+                if is_truthy_with(keep, ctx.config.truthiness) {
+                    kept += 1u64
+                    ctx.check_output(kept)?
+                    ob.push(k, v)
+                }
+            }
+            ob.finish()
+        },
+        _ => fail LogicError.InvalidArguments { op: "filter", message: "expected array, object, or null" },
+    }
+}
+
+priv fn eval_reduce(
+    e: Engine,
+    c: CompiledLogic,
+    arg_start: u64,
+    arg_len: u64,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    if arg_len < 2u64 {
+        fail LogicError.InvalidArguments { op: "reduce", message: "expected 2 or 3 arguments" }
+    }
+    let init: std.json.Value = if arg_len >= 3u64 {
+        eval_node(e, c, c.children[arg_start + 2u64], root, mut frames, mut ctx, depth + 1u64)?
+    } else {
+        .Null
+    }
+    let src: std.json.Value = eval_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64)?
+    let body_id: u64 = c.children[arg_start + 1u64]
+    let saved_depth: u64 = frames.len()
+    defer {
+        frames.truncate(saved_depth)
+    }
+    match src {
+        .List { items } => {
+            let n: u64 = items.len()
+            if n == 0u64 {
+                return init
+            }
+            ctx.charge(n)?
+            let acc: std.json.Value = move init
+            for i in 0u64..n {
+                frames.push(.Reduce { current: items.get(i).clone(), accumulator: move acc })
+                let next_acc: std.json.Value = eval_node(e, c, body_id, root, mut frames, mut ctx, depth + 1u64)?
+                frames.truncate(saved_depth)
+                acc = move next_acc
+            }
+            acc
+        },
+        .Object { values, .. } => {
+            let n: u64 = values.len()
+            if n == 0u64 {
+                return init
+            }
+            ctx.charge(n)?
+            let acc: std.json.Value = move init
+            for i in 0u64..n {
+                frames.push(.Reduce { current: values.get(i).clone(), accumulator: move acc })
+                let next_acc: std.json.Value = eval_node(e, c, body_id, root, mut frames, mut ctx, depth + 1u64)?
+                frames.truncate(saved_depth)
+                acc = move next_acc
+            }
+            acc
+        },
+        _ => init,
+    }
+}
+
+priv fn eval_quantifier(
+    e: Engine,
+    c: CompiledLogic,
+    op: OpKind,
+    arg_start: u64,
+    arg_len: u64,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    if arg_len < 2u64 {
+        fail LogicError.InvalidArguments { op: op.name(), message: "expected 2 arguments" }
+    }
+    let empty_ans: bool = op is .None
+    let short_on: bool = !(op is .All)
+    let src: std.json.Value = eval_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64)?
+    let pred_id: u64 = c.children[arg_start + 1u64]
+    let saved_depth: u64 = frames.len()
+    defer {
+        frames.truncate(saved_depth)
+    }
+    match src {
+        .List { items } => {
+            let n: u64 = items.len()
+            if n == 0u64 {
+                return .Bool { value: empty_ans }
+            }
+            ctx.charge(n)?
+            for i in 0u64..n {
+                frames.push(.Data { value: items.get(i).clone(), index: .Some(i), key: .None })
+                let r: std.json.Value = eval_node(e, c, pred_id, root, mut frames, mut ctx, depth + 1u64)?
+                frames.truncate(saved_depth)
+                if is_truthy_with(r, ctx.config.truthiness) == short_on {
+                    return .Bool { value: op is .Some }
+                }
+            }
+            .Bool { value: !(op is .Some) }
+        },
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            if n == 0u64 {
+                return .Bool { value: empty_ans }
+            }
+            ctx.charge(n)?
+            for i in 0u64..n {
+                frames.push(.Data { value: values.get(i).clone(), index: .Some(i), key: .Some(keys.get(i).clone()) })
+                let r: std.json.Value = eval_node(e, c, pred_id, root, mut frames, mut ctx, depth + 1u64)?
+                frames.truncate(saved_depth)
+                if is_truthy_with(r, ctx.config.truthiness) == short_on {
+                    return .Bool { value: op is .Some }
+                }
+            }
+            .Bool { value: !(op is .Some) }
+        },
+        _ => .Bool { value: empty_ans },
+    }
+}
+
+priv fn eval_merge(
+    e: Engine,
+    c: CompiledLogic,
+    arg_start: u64,
+    arg_len: u64,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    let out: Vec<std.json.Value> = Vec.new<std.json.Value>()
+    for i in 0u64..arg_len {
+        let av: std.json.Value = eval_node(e, c, c.children[arg_start + i], root, mut frames, mut ctx, depth + 1u64)?
+        match av {
+            .Null => (),
+            .List { items } => {
+                ctx.charge(items.len())?
+                for j in 0u64..items.len() {
+                    let elem: std.json.Value = items.get(j)
+                    if !elem.is_null() {
+                        ctx.check_output(out.len() + 1u64)?
+                        out.push(elem.clone())
+                    }
+                }
+            },
+            _ => {
+                ctx.check_output(out.len() + 1u64)?
+                out.push(move av)
+            },
+        }
+    }
+    value_list_from_vec(move out)
+}
+
+priv fn eval_in(
+    e: Engine,
+    c: CompiledLogic,
+    arg_start: u64,
+    arg_len: u64,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    if arg_len < 2u64 {
+        fail LogicError.InvalidArguments { op: "in", message: "expected 2 arguments" }
+    }
+    let needle: std.json.Value = eval_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64)?
+    let haystack: std.json.Value = eval_node(e, c, c.children[arg_start + 1u64], root, mut frames, mut ctx, depth + 1u64)?
+    match haystack {
+        .Str { value: h } => match needle {
+            .Str { value: n } => .Bool { value: h.contains(n) },
+            _ => .Bool { value: false },
+        },
+        .List { items } => {
+            ctx.charge(items.len())?
+            for i in 0u64..items.len() {
+                if strict_eq(items.get(i), needle, ctx.limits.max_depth)? {
+                    return .Bool { value: true }
+                }
+            }
+            .Bool { value: false }
+        },
+        _ => .Bool { value: false },
+    }
+}
+
+// --- String Operators ---
+
+priv fn eval_cat(
+    e: Engine,
+    c: CompiledLogic,
+    arg_start: u64,
+    arg_len: u64,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    if arg_len == 0u64 {
+        return .Str { value: "" }
+    }
+    let max_bytes: u64 = ctx.limits.max_output_items * 64u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..arg_len {
+        let av: std.json.Value = eval_node(e, c, c.children[arg_start + i], root, mut frames, mut ctx, depth + 1u64)?
+        match av {
+            .List { items } => {
+                ctx.charge(items.len())?
+                for j in 0u64..items.len() {
+                    let s: str = value_to_string(items.get(j))
+                    if s.len() > max_bytes || out.len() > max_bytes - s.len() {
+                        fail LogicError.MaxOutputExceeded { limit: ctx.limits.max_output_items }
+                    }
+                    out.push_str(s)
+                }
+            },
+            _ => {
+                let s: str = value_to_string(av)
+                if s.len() > max_bytes || out.len() > max_bytes - s.len() {
+                    fail LogicError.MaxOutputExceeded { limit: ctx.limits.max_output_items }
+                }
+                out.push_str(s)
+            },
+        }
+    }
+    let res_str: str = out.to_str() ?? ""
+    .Str { value: res_str }
+}
+
+priv fn eval_substr_op(
+    e: Engine,
+    c: CompiledLogic,
+    arg_start: u64,
+    arg_len: u64,
+    root: std.json.Value,
+    mut frames: Vec<ScopeFrame>,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    if arg_len == 0u64 {
+        return .Str { value: "" }
+    }
+    let v0: std.json.Value = eval_node(e, c, c.children[arg_start], root, mut frames, mut ctx, depth + 1u64)?
+    let text: str = value_to_string(v0)
+    if arg_len == 1u64 {
+        return .Str { value: text }
+    }
+    let v1: std.json.Value = eval_node(e, c, c.children[arg_start + 1u64], root, mut frames, mut ctx, depth + 1u64)?
+    let start: i64 = coerce_whole_i64(v1) ?? 0i64
+    let len_opt: Option<i64> = if arg_len >= 3u64 {
+        let v2: std.json.Value = eval_node(e, c, c.children[arg_start + 2u64], root, mut frames, mut ctx, depth + 1u64)?
+        coerce_whole_i64(v2)
+    } else {
+        .None
+    }
+    .Str { value: eval_substr(text, start, len_opt) }
+}
+
+priv fn coerce_whole_i64(v: std.json.Value) -> Option<i64> {
+    match coerce_to_i64(v) {
+        .Some(i) => .Some(i),
+        .None => match coerce_to_f64(v) {
+            .Some(f) => {
+                if std.f64.trunc(f) == f && f >= -9007199254740992.0f64 && f <= 9007199254740992.0f64 {
+                    .Some(f.to_i64())
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        },
+    }
+}
+
+// --- Public Convenience Entry Points ---
+
+/// Parses an RFC 8259 JSON string or returns `LogicError.InvalidJson`.
+pub fn parse_json_or_err(text: str) -> std.json.Value fails { LogicError } {
+    try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { at, expected, .. } => {
+            fail LogicError.InvalidJson { at, message: "expected ${expected}" }
+        },
+    }
+}
+
+/// Evaluates `c` against `data` with default `EvalConfig` and `EvalLimits`.
+pub fn CompiledLogic.eval(c: CompiledLogic, data: std.json.Value) -> std.json.Value fails { LogicError } {
+    let engine: Engine = Engine.new()
+    engine.eval(c, data)?
+}
+
+/// Evaluates `c` against a JSON data string with default `EvalConfig` and `EvalLimits`.
+pub fn CompiledLogic.eval_str(c: CompiledLogic, data_json: str) -> std.json.Value fails { LogicError } {
+    let data: std.json.Value = parse_json_or_err(data_json)?
+    c.eval(data)?
+}
+
+/// Evaluates `c` against `data` under custom `EvalLimits`.
+pub fn CompiledLogic.eval_with_limits(
+    c: CompiledLogic,
+    data: std.json.Value,
+    limits: EvalLimits,
+) -> std.json.Value fails { LogicError } {
+    let engine: Engine = Engine.with_config(EvalConfig.default(), limits)
+    engine.eval(c, data)?
+}
+
+/// Evaluates `c` against `data` using a caller-supplied `EvalContext` (returning captured `logs` and `steps`).
+pub fn CompiledLogic.eval_with_context(
+    c: CompiledLogic,
+    data: std.json.Value,
+    mut ctx: EvalContext,
+) -> std.json.Value fails { LogicError } {
+    let engine: Engine = Engine.with_config(ctx.config, ctx.limits)
+    engine.eval_with_context(c, data, mut ctx)?
+}
+
+/// Evaluates `c` against `data` using a caller-provided `CustomOps` service layer.
+pub fn CompiledLogic.eval_with_custom(
+    c: CompiledLogic,
+    data: std.json.Value,
+    mut ctx: EvalContext,
+) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    let engine: Engine = Engine.with_config(ctx.config, ctx.limits)
+    engine.eval_with_context_and_service(c, data, mut ctx)?
+}
+
+/// One-shot convenience: compiles `rule_json`, parses `data_json`, and evaluates immediately.
+pub fn eval_json(rule_json: str, data_json: str) -> std.json.Value fails { LogicError } {
+    let compiled: CompiledLogic = compile_str(rule_json)?
+    let data: std.json.Value = parse_json_or_err(data_json)?
+    compiled.eval(data)?
+}
+
+/// One-shot convenience: compiles a parsed JSON `rule` and evaluates it against `data`.
+pub fn eval_value(rule: std.json.Value, data: std.json.Value) -> std.json.Value fails { LogicError } {
+    let compiled: CompiledLogic = compile_value(rule)?
+    compiled.eval(data)?
+}

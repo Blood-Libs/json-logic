@@ -1,0 +1,471 @@
+/// Official JSONLogic specification compliance suite (`compatible.json`, `truthiness.json`,
+/// `val.json`, `exists.json`, `chained.json`, `additional.json`, `var-computed-path.json`,
+/// `scopes.json`, `empty-objects.json`, `unknown-operators.json`, `literal-arguments.json`,
+/// `comparison/*`, `array/merge.json`, `arithmetic/plus.json`, `structured-objects.json`).
+namespace json_logic
+
+priv fn assert_eval(rule_json: str, data_json: str, want_json: str) fails { LogicError } {
+    let got: std.json.Value = eval_json(rule_json, data_json)?
+    let want: std.json.Value = parse_json_or_err(want_json)?
+    assert json_equal(got, want)
+}
+
+priv fn assert_eval_strict(rule_json: str, data_json: str, want_json: str) fails { LogicError } {
+    let engine: Engine = Engine.with_config(EvalConfig.datalogic_strict(), EvalLimits.default())
+    let got: std.json.Value = engine.eval_str(rule_json, data_json)?
+    let want: std.json.Value = parse_json_or_err(want_json)?
+    assert json_equal(got, want)
+}
+
+priv fn assert_eval_err(rule_json: str, data_json: str) {
+    let res: Result<std.json.Value, LogicError> = try eval_json(rule_json, data_json)
+    assert res.is_err()
+}
+
+priv fn assert_eval_strict_err(rule_json: str, data_json: str) {
+    let engine: Engine = Engine.with_config(EvalConfig.datalogic_strict(), EvalLimits.default())
+    let res: Result<std.json.Value, LogicError> = try engine.eval_str(rule_json, data_json)
+    assert res.is_err()
+}
+
+test "spec: non-rules and empty objects pass through" {
+    assert_eval("true", "null", "true")?
+    assert_eval("false", "null", "false")?
+    assert_eval("17", "null", "17")?
+    assert_eval("3.14", "null", "3.14")?
+    assert_eval("\"apple\"", "null", "\"apple\"")?
+    assert_eval("null", "null", "null")?
+    assert_eval("[\"a\",\"b\"]", "null", "[\"a\",\"b\"]")?
+    assert_eval("{}", "null", "{}")?
+    assert_eval("[{},{}]", "null", "[{},{}]")?
+}
+
+test "spec: equality (==, ===, !=, !==) including loose coercion and >2^53 integers" {
+    // compatible.json equality
+    assert_eval("{\"==\":[1,1]}", "null", "true")?
+    assert_eval("{\"==\":[1,\"1\"]}", "null", "true")?
+    assert_eval("{\"==\":[1,2]}", "null", "false")?
+    assert_eval("{\"===\":[1,1]}", "null", "true")?
+    assert_eval("{\"===\":[1,\"1\"]}", "null", "false")?
+    assert_eval("{\"===\":[1,2]}", "null", "false")?
+    assert_eval("{\"!=\":[1,2]}", "null", "true")?
+    assert_eval("{\"!=\":[1,1]}", "null", "false")?
+    assert_eval("{\"!=\":[1,\"1\"]}", "null", "false")?
+    assert_eval("{\"!==\":[1,2]}", "null", "true")?
+    assert_eval("{\"!==\":[1,1]}", "null", "false")?
+    assert_eval("{\"!==\":[1,\"1\"]}", "null", "true")?
+
+    // Variadic == and === with short-circuit
+    assert_eval("{\"==\":[3,3,3]}", "{}", "true")?
+    assert_eval("{\"==\":[3,2,3]}", "{}", "false")?
+    assert_eval("{\"==\":[3,2,{\"/\":[1,0]}]}", "{}", "false")?
+    assert_eval("{\"===\":[3,3,3]}", "{}", "true")?
+    assert_eval("{\"===\":[3,3,2]}", "{}", "false")?
+    assert_eval("{\"===\":[3,2,{\"/\":[1,0]}]}", "{}", "false")?
+    assert_eval("{\"!=\":[3,3,{\"/\":[1,0]}]}", "{}", "false")?
+
+    // Loose coercion table
+    assert_eval("{\"==\":[null,0]}", "{}", "true")?
+    assert_eval("{\"==\":[null,1]}", "{}", "false")?
+    assert_eval("{\"==\":[null,false]}", "{}", "true")?
+    assert_eval("{\"==\":[null,true]}", "{}", "false")?
+    assert_eval("{\"==\":[null,\"\"]}", "{}", "true")?
+    assert_eval("{\"==\":[1,true]}", "{}", "true")?
+    assert_eval("{\"==\":[0,false]}", "{}", "true")?
+    assert_eval("{\"==\":[\"true\",true]}", "{}", "true")?
+    assert_eval("{\"==\":[\"false\",false]}", "{}", "true")?
+    assert_eval("{\"==\":[5,\"5.0\"]}", "{}", "true")?
+    assert_eval("{\"==\":[1,\"A\"]}", "{}", "false")?
+    assert_eval("{\"==\":[[],[1]]}", "{}", "false")?
+
+    // Strict datalogic-rs loose_equality_errors mode
+    assert_eval_strict_err("{\"==\":[1,\"A\"]}", "{}")
+    assert_eval_strict_err("{\"==\":[5,\"NaN\"]}", "{}")
+    assert_eval_strict_err("{\"==\":[5,\"inf\"]}", "{}")
+    assert_eval_strict_err("{\"==\":[[],[1]]}", "{}")
+    assert_eval_strict_err("{\"==\":[{},1]}", "{}")
+    assert_eval_strict("{\"==\":[null,0]}", "{}", "true")?
+
+    // Exact integers above 2^53 (IEEE-754 f64 would collide 9007199254740992 and 9007199254740993)
+    assert_eval("{\"==\":[{\"var\":\"a\"},{\"var\":\"b\"}]}", "{\"a\":9007199254740993,\"b\":9007199254740992}", "false")?
+    assert_eval("{\"==\":[{\"var\":\"a\"},\"9007199254740992\"]}", "{\"a\":9007199254740993}", "false")?
+    assert_eval("{\"==\":[{\"var\":\"a\"},\"9007199254740993\"]}", "{\"a\":9007199254740993}", "true")?
+    assert_eval("{\"===\":[{\"var\":\"a\"},{\"var\":\"b\"}]}", "{\"a\":9007199254740993,\"b\":9007199254740992}", "false")?
+    assert_eval("{\"===\":[[{\"var\":\"a\"}],[{\"var\":\"b\"}]]}", "{\"a\":9007199254740993,\"b\":9007199254740992}", "false")?
+    assert_eval("{\"===\":[1,1.0]}", "{}", "true")?
+
+    // Invalid arity
+    assert_eval_err("{\"==\":[1]}", "{}")
+    assert_eval_err("{\"==\":1}", "{}")
+    assert_eval_err("{\"==\":[]}", "{}")
+    assert_eval_err("{\"===\":[1]}", "{}")
+    assert_eval_err("{\"!=\":[1]}", "{}")
+    assert_eval_err("{\"!==\":[1]}", "{}")
+}
+
+test "spec: ordered comparisons (>, >=, <, <=) and chained between" {
+    assert_eval("{\">\":[2,1]}", "null", "true")?
+    assert_eval("{\">\":[1,1]}", "null", "false")?
+    assert_eval("{\">\":[1,2]}", "null", "false")?
+    assert_eval("{\">\":[\"2\",1]}", "null", "true")?
+    assert_eval("{\">=\":[2,1]}", "null", "true")?
+    assert_eval("{\">=\":[1,1]}", "null", "true")?
+    assert_eval("{\">=\":[1,2]}", "null", "false")?
+    assert_eval("{\">=\":[\"2\",1]}", "null", "true")?
+    assert_eval("{\"<\":[2,1]}", "null", "false")?
+    assert_eval("{\"<\":[1,1]}", "null", "false")?
+    assert_eval("{\"<\":[1,2]}", "null", "true")?
+    assert_eval("{\"<\":[\"1\",2]}", "null", "true")?
+    assert_eval("{\"<=\":[2,1]}", "null", "false")?
+    assert_eval("{\"<=\":[1,1]}", "null", "true")?
+    assert_eval("{\"<=\":[1,2]}", "null", "true")?
+    assert_eval("{\"<=\":[\"1\",2]}", "null", "true")?
+
+    // Chained between comparisons (3+ args) + short-circuit
+    assert_eval("{\"<\":[1,2,3]}", "null", "true")?
+    assert_eval("{\"<\":[1,1,3]}", "null", "false")?
+    assert_eval("{\"<\":[1,4,3]}", "null", "false")?
+    assert_eval("{\"<=\":[1,2,3]}", "null", "true")?
+    assert_eval("{\"<=\":[1,1,3]}", "null", "true")?
+    assert_eval("{\"<=\":[1,4,3]}", "null", "false")?
+    assert_eval("{\"<\":[1,{\"var\":\"x\"},10]}", "{\"x\":5}", "true")?
+    assert_eval("{\"<\":[1,{\"var\":\"x\"},10]}", "{\"x\":10}", "false")?
+    assert_eval("{\"<\":[3,2,{\"/\":[1,0]}]}", "{}", "false")?
+
+    // Lexicographic string comparison & boolean ordering
+    assert_eval("{\"<\":[\"a\",\"b\"]}", "{}", "true")?
+    assert_eval("{\"<\":[\"b\",\"a\"]}", "{}", "false")?
+    assert_eval("{\"<\":[false,true]}", "{}", "true")?
+    assert_eval("{\"<\":[true,false]}", "{}", "false")?
+
+    // Invalid arity & NaN
+    assert_eval_err("{\"<\":[1]}", "{}")
+    assert_eval_err("{\"<\":1}", "{}")
+    assert_eval_err("{\"<\":[2023,\"2024-01-01\"]}", "{}")
+}
+
+test "spec: truthiness (!, !!, and, or, if, ?:, ??) exact semantics" {
+    // truthiness.json
+    assert_eval("{\"!!\":true}", "null", "true")?
+    assert_eval("{\"!!\":false}", "null", "false")?
+    assert_eval("{\"!!\":1}", "null", "true")?
+    assert_eval("{\"!!\":0}", "null", "false")?
+    assert_eval("{\"!!\":-1}", "null", "true")?
+    assert_eval("{\"!!\":[[]]}", "null", "false")?
+    assert_eval("{\"!!\":{}}", "null", "false")?
+    assert_eval("{\"!!\":[{}]}", "null", "false")?
+    assert_eval("{\"!!\":\"\"}", "null", "false")?
+    assert_eval("{\"!!\":null}", "null", "false")?
+    assert_eval("{\"!!\":{\"val\":\"obj\"}}", "{\"obj\":{}}", "false")?
+    assert_eval("{\"!!\":{\"val\":\"obj\"}}", "{\"obj\":{\"a\":0}}", "true")?
+    assert_eval("{\"!!\":{\"val\":\"obj\"}}", "{\"obj\":{\"\":0}}", "true")?
+    assert_eval("{\"!!\":[\"0\"]}", "null", "true")?
+    assert_eval("{\"!\":[\"0\"]}", "null", "false")?
+    assert_eval("{\"!\":[false]}", "null", "true")?
+    assert_eval("{\"!\":false}", "null", "true")?
+    assert_eval("{\"!\":[true]}", "null", "false")?
+    assert_eval("{\"!\":true}", "null", "false")?
+    assert_eval("{\"!\":0}", "null", "true")?
+    assert_eval("{\"!\":1}", "null", "false")?
+    assert_eval("{\"!\":[[]]}", "null", "true")?
+    assert_eval("{\"!\":[\"\"]}", "null", "true")?
+
+    // and / or return exact operand values and short-circuit
+    assert_eval("{\"or\":[true,true]}", "null", "true")?
+    assert_eval("{\"or\":[false,true]}", "null", "true")?
+    assert_eval("{\"or\":[false,false]}", "null", "false")?
+    assert_eval("{\"or\":[1,3]}", "null", "1")?
+    assert_eval("{\"or\":[3,false]}", "null", "3")?
+    assert_eval("{\"or\":[false,3]}", "null", "3")?
+    assert_eval("{\"or\":[[],true]}", "null", "true")?
+    assert_eval("{\"or\":[\"0\",true]}", "null", "\"0\"")?
+    assert_eval("{\"or\":[1,{\"/\":[1,0]}]}", "null", "1")?
+
+    assert_eval("{\"and\":[true,true]}", "null", "true")?
+    assert_eval("{\"and\":[false,true]}", "null", "false")?
+    assert_eval("{\"and\":[1,3]}", "null", "3")?
+    assert_eval("{\"and\":[3,false]}", "null", "false")?
+    assert_eval("{\"and\":[false,3]}", "null", "false")?
+    assert_eval("{\"and\":[[],true]}", "null", "[]")?
+    assert_eval("{\"and\":[0,true]}", "null", "0")?
+    assert_eval("{\"and\":[\"\",true]}", "null", "\"\"")?
+    assert_eval("{\"and\":[\"0\",true]}", "null", "true")?
+    assert_eval("{\"and\":[0,{\"/\":[1,0]}]}", "null", "0")?
+
+    // if / ?: multi-clause and short-circuit
+    assert_eval("{\"if\":[]}", "null", "null")?
+    assert_eval("{\"if\":[true]}", "null", "true")?
+    assert_eval("{\"if\":[\"apple\"]}", "null", "\"apple\"")?
+    assert_eval("{\"if\":[true,\"apple\"]}", "null", "\"apple\"")?
+    assert_eval("{\"if\":[false,\"apple\"]}", "null", "null")?
+    assert_eval("{\"if\":[true,\"apple\",\"banana\"]}", "null", "\"apple\"")?
+    assert_eval("{\"if\":[false,\"apple\",\"banana\"]}", "null", "\"banana\"")?
+    assert_eval("{\"?:\":[true,1,2]}", "null", "1")?
+    assert_eval("{\"?:\":[false,1,2]}", "null", "2")?
+    assert_eval("{\"if\":[[],\"apple\",\"banana\"]}", "null", "\"banana\"")?
+    assert_eval("{\"if\":[[1],\"apple\",\"banana\"]}", "null", "\"apple\"")?
+    assert_eval("{\"if\":[\"\",\"apple\",\"banana\"]}", "null", "\"banana\"")?
+    assert_eval("{\"if\":[\"0\",\"apple\",\"banana\"]}", "null", "\"apple\"")?
+    assert_eval("{\"if\":[false,\"apple\",false,\"banana\",true,\"carrot\",\"date\"]}", "null", "\"carrot\"")?
+    assert_eval("{\"if\":[false,\"apple\",false,\"banana\",false,\"carrot\",\"date\"]}", "null", "\"date\"")?
+    assert_eval("{\"if\":[false,\"apple\",false,\"banana\",false,\"carrot\"]}", "null", "null")?
+    assert_eval("{\"if\":[true,\"safe\",{\"/\":[1,0]}]}", "null", "\"safe\"")?
+    assert_eval("{\"if\":[false,{\"/\":[1,0]},\"safe\"]}", "null", "\"safe\"")?
+
+    // Coalesce (??)
+    assert_eval("{\"??\":[null,null,42,{\"/\":[1,0]}]}", "null", "42")?
+    assert_eval("{\"??\":[null,false,99]}", "null", "false")?
+    assert_eval("{\"??\":[null,null]}", "null", "null")?
+}
+
+test "spec: arithmetic (+, -, *, /, %, min, max) and literal vs computed arrays" {
+    assert_eval("{\"+\":[]}", "null", "0")?
+    assert_eval("{\"+\":[1,2]}", "null", "3")?
+    assert_eval("{\"+\":[2,2,2]}", "null", "6")?
+    assert_eval("{\"+\":[1]}", "null", "1")?
+    assert_eval("{\"+\":[\"1\",1]}", "null", "2")?
+    assert_eval("{\"+\":\"0\"}", "null", "0")?
+    assert_eval("{\"===\":[0,{\"+\":\"0\"}]}", "null", "true")?
+    assert_eval("{\"+\":[1,\"2\",3,\"4\",\"\",true,false,null]}", "null", "11")?
+
+    assert_eval("{\"*\":[]}", "null", "1")?
+    assert_eval("{\"*\":[3,2]}", "null", "6")?
+    assert_eval("{\"*\":[2,2,2]}", "null", "8")?
+    assert_eval("{\"*\":[1]}", "null", "1")?
+    assert_eval("{\"*\":[\"1\",1]}", "null", "1")?
+
+    assert_eval("{\"-\":[2,3]}", "null", "-1")?
+    assert_eval("{\"-\":[3,2]}", "null", "1")?
+    assert_eval("{\"-\":[3]}", "null", "-3")?
+    assert_eval("{\"-\":3}", "null", "-3")?
+    assert_eval("{\"-\":[\"1\",1]}", "null", "0")?
+    assert_eval("{\"-\":[10,3,2]}", "null", "5")?
+
+    assert_eval("{\"/\":[4,2]}", "null", "2")?
+    assert_eval("{\"/\":[2,4]}", "null", "0.5")?
+    assert_eval("{\"/\":[\"1\",1]}", "null", "1")?
+    assert_eval("{\"/\":[2]}", "null", "0.5")?
+    assert_eval("{\"%\":[1,2]}", "null", "1")?
+    assert_eval("{\"%\":[2,2]}", "null", "0")?
+    assert_eval("{\"%\":[3,2]}", "null", "1")?
+
+    // Division / modulo by zero must fail cleanly (never trap)
+    assert_eval_err("{\"/\":[1,0]}", "null")
+    assert_eval_err("{\"%\":[5,0]}", "null")
+
+    // Integer overflow promotes cleanly to f64 (never traps)
+    let ov: std.json.Value = eval_json("{\"+\":[9223372036854775807,1]}", "null")?
+    assert ov.is_number()
+    let neg_min: std.json.Value = eval_json("{\"-\":[-9223372036854775808]}", "null")?
+    assert neg_min.is_number()
+
+    // min / max variadic, single, and logic-chained
+    assert_eval("{\"max\":[1,2,3]}", "null", "3")?
+    assert_eval("{\"max\":[1,3,3]}", "null", "3")?
+    assert_eval("{\"max\":[3,2,1]}", "null", "3")?
+    assert_eval("{\"max\":[1]}", "null", "1")?
+    assert_eval("{\"max\":1}", "{}", "1")?
+    assert_eval("{\"min\":[1,2,3]}", "null", "1")?
+    assert_eval("{\"min\":[3,2,1]}", "null", "1")?
+    assert_eval("{\"min\":[1]}", "null", "1")?
+    assert_eval("{\"max\":{\"val\":\"data\"}}", "{\"data\":[1,2,3]}", "3")?
+    assert_eval("{\"+\":{\"merge\":[{\"val\":\"x\"},{\"val\":\"y\"}]}}", "{\"x\":[1,2],\"y\":3}", "6")?
+
+    // literal-arguments.json: literal array vs computed array
+    assert_eval_err("{\"+\":[[1,2]]}", "null")
+    assert_eval_err("{\"max\":[[1,5]]}", "null")
+    assert_eval("{\"*\":[{\"merge\":[[2],[3]]}]}", "null", "6")?
+    assert_eval("{\"+\":[{\"if\":[true,[-1,-3],0]}]}", "null", "-4")?
+    assert_eval("{\"max\":[{\"merge\":[[1],[5]]}]}", "null", "5")?
+    assert_eval("{\"min\":[{\"if\":[true,[4,2],0]}]}", "null", "2")?
+}
+
+test "spec: var, val, exists, missing, missing_some, computed paths, and scopes" {
+    // var basics
+    assert_eval("{\"var\":[\"a\"]}", "{\"a\":1}", "1")?
+    assert_eval("{\"var\":[\"b\"]}", "{\"a\":1}", "null")?
+    assert_eval("{\"var\":[\"a\"]}", "null", "null")?
+    assert_eval("{\"var\":\"a\"}", "{\"a\":1}", "1")?
+    assert_eval("{\"var\":[\"a\",1]}", "null", "1")?
+    assert_eval("{\"var\":[\"b\",2]}", "{\"a\":1}", "2")?
+    assert_eval("{\"var\":\"a.b\"}", "{\"a\":{\"b\":\"c\"}}", "\"c\"")?
+    assert_eval("{\"var\":\"a.q\"}", "{\"a\":{\"b\":\"c\"}}", "null")?
+    assert_eval("{\"var\":[\"a.q\",9]}", "{\"a\":{\"b\":\"c\"}}", "9")?
+    assert_eval("{\"var\":1}", "[\"apple\",\"banana\"]", "\"banana\"")?
+    assert_eval("{\"var\":\"1\"}", "[\"apple\",\"banana\"]", "\"banana\"")?
+    assert_eval("{\"var\":\"1.1\"}", "[\"apple\",[\"banana\",\"beer\"]]", "\"beer\"")?
+    assert_eval("{\"var\":\"\"}", "1", "1")?
+    assert_eval("{\"var\":null}", "1", "1")?
+    assert_eval("{\"var\":[]}", "1", "1")?
+    assert_eval("[1,{\"var\":\"x\"},3]", "{\"x\":2}", "[1,2,3]")?
+
+    // var computed path + default (var-computed-path.json)
+    assert_eval("{\"var\":[{\"cat\":[\"a.\",{\"var\":\"g\"}]},\"D\"]}", "{\"g\":\"y\",\"a\":{\"y\":7}}", "7")?
+    assert_eval("{\"var\":[{\"var\":\"f\"},\"D\"]}", "{\"f\":\"x\"}", "\"D\"")?
+    assert_eval("{\"var\":[{\"cat\":[\"n\"]},\"D\"]}", "{\"n\":null}", "null")?
+    assert_eval("{\"var\":[{\"cat\":[\"z\"]},\"D\"]}", "{\"z\":0}", "0")?
+    assert_eval("{\"var\":[{\"cat\":[\"f\"]},\"D\"]}", "{\"f\":false}", "false")?
+    assert_eval("{\"var\":[{\"cat\":[\"e\"]},\"D\"]}", "{\"e\":\"\"}", "\"\"")?
+    assert_eval("{\"var\":[{\"+\":null},false]}", "null", "false")?
+    assert_eval("{\"var\":[{\"var\":\"nope\"},\"D\"]}", "{\"k\":1}", "{\"k\":1}")?
+    assert_eval("{\"var\":[[\"a\",\"y\"],\"D\"]}", "{\"a\":{\"y\":7}}", "7")?
+    assert_eval("{\"var\":[[\"a\",\"q\"],\"D\"]}", "{\"a\":{\"y\":7}}", "\"D\"")?
+    assert_eval("{\"var\":{\"cat\":[\"a\",\".b\"]}}", "{\"a.b\":7,\"a\":{\"b\":1}}", "7")?
+    assert_eval("{\"var\":\"a.b\"}", "{\"a.b\":7,\"a\":{\"b\":1}}", "1")?
+
+    // val (val.json)
+    assert_eval("{\"val\":\"hello\"}", "{\"hello\":0}", "0")?
+    assert_eval("{\"val\":[\"hello\",\"world\"]}", "{\"hello\":{\"world\":1}}", "1")?
+    assert_eval("{\"val\":\"\"}", "{\"\":1}", "1")?
+    assert_eval("{\"val\":[\"\",\"\"]}", "{\"\":{\"\":2}}", "2")?
+    assert_eval("{\"val\":[1]}", "[1,2]", "2")?
+    assert_eval("{\"val\":[\"arr\",1]}", "{\"arr\":[1,2]}", "2")?
+    assert_eval("{\"val\":\".\"}", "{\".\":20}", "20")?
+    assert_eval("{\"val\":\"o.a\"}", "{\"o\":{\"a\":1}}", "null")?
+    assert_eval("{\"val\":[]}", "{\"\":21}", "{\"\":21}")?
+    assert_eval("{\"map\":[[1,2,3],{\"+\":[{\"val\":[]},1]}]}", "null", "[2,3,4]")?
+
+    // exists (exists.json)
+    assert_eval("{\"exists\":\"hello\"}", "{\"hello\":1}", "true")?
+    assert_eval("{\"exists\":[\"hello\"]}", "{\"hello\":1}", "true")?
+    assert_eval("{\"exists\":\"hello\"}", "{\"world\":1}", "false")?
+    assert_eval("{\"exists\":[\"\"]}", "{\"\":1}", "true")?
+    assert_eval("{\"exists\":[\"\"]}", "{\"hello\":1}", "false")?
+    assert_eval("{\"exists\":[\"hello\",\"world\"]}", "{\"hello\":{\"world\":false}}", "true")?
+    assert_eval("{\"exists\":[\"hello\",\"world\"]}", "{\"hello\":{\"x\":false}}", "false")?
+    assert_eval("{\"exists\":\"hello\"}", "{\"hello\":null}", "true")?
+
+    // missing & missing_some
+    assert_eval("{\"missing\":[]}", "null", "[]")?
+    assert_eval("{\"missing\":[\"a\"]}", "null", "[\"a\"]")?
+    assert_eval("{\"missing\":\"a\"}", "{\"a\":\"apple\"}", "[]")?
+    assert_eval("{\"missing\":[\"a\",\"b\"]}", "{\"a\":\"apple\"}", "[\"b\"]")?
+    assert_eval("{\"missing\":[\"a.b\",\"a.c\"]}", "{\"a\":{\"b\":\"ok\"}}", "[\"a.c\"]")?
+    assert_eval("{\"missing\":{\"merge\":[\"vin\",{\"if\":[{\"var\":\"financing\"},[\"apr\"],[]]}]}}", "{\"financing\":true}", "[\"vin\",\"apr\"]")?
+    assert_eval("{\"missing\":{\"merge\":[\"vin\",{\"if\":[{\"var\":\"financing\"},[\"apr\"],[]]}]}}", "{\"financing\":false}", "[\"vin\"]")?
+    assert_eval("{\"missing\":{\"var\":\"paths\"}}", "{\"paths\":[\"a\",\"b.c\"],\"a\":1}", "[\"b.c\"]")?
+    assert_eval("{\"missing_some\":[1,[\"a\",\"b\"]]}", "{\"a\":\"apple\"}", "[]")?
+    assert_eval("{\"missing_some\":[1,[\"a\",\"b\"]]}", "{\"c\":\"carrot\"}", "[\"a\",\"b\"]")?
+    assert_eval("{\"missing_some\":[2,[\"a\",\"b\",\"c\"]]}", "{\"a\":\"apple\",\"d\":\"durian\"}", "[\"b\",\"c\"]")?
+    assert_eval("{\"missing_some\":[2.5,[\"a\",\"b\",\"c\"]]}", "{\"a\":1,\"b\":2}", "[\"c\"]")?
+    assert_eval("{\"missing_some\":[-1.5,[\"a\",\"b\"]]}", "{}", "[]")?
+
+    // Scope climbing & iterator metadata (scopes.json)
+    assert_eval("{\"map\":[{\"val\":\"numbers\"},{\"+\":[{\"val\":[[1],\"index\"]},{\"val\":[]}]}]}", "{\"numbers\":[1,2,3]}", "[1,3,5]")?
+    assert_eval("{\"map\":[{\"val\":\"numbers\"},{\"+\":[{\"val\":[[2],\"value\"]},{\"val\":[]}]}]}", "{\"numbers\":[1,2,3],\"value\":10}", "[11,12,13]")?
+    assert_eval(
+        "{\"filter\":[{\"val\":\"people\"},{\"===\":[{\"val\":\"department\"},{\"val\":[[2],\"department\"]}]}]}",
+        "{\"department\":\"Eng\",\"people\":[{\"name\":\"A\",\"department\":\"Eng\"},{\"name\":\"B\",\"department\":\"Sales\"}]}",
+        "[{\"name\":\"A\",\"department\":\"Eng\"}]",
+    )?
+}
+
+test "spec: array operators (map, filter, reduce, all, none, some, merge, in)" {
+    // filter
+    assert_eval("{\"filter\":[{\"var\":\"integers\"},true]}", "{\"integers\":[1,2,3]}", "[1,2,3]")?
+    assert_eval("{\"filter\":[{\"var\":\"integers\"},false]}", "{\"integers\":[1,2,3]}", "[]")?
+    assert_eval("{\"filter\":[{\"var\":\"integers\"},{\">=\":[{\"var\":\"\"},2]}]}", "{\"integers\":[1,2,3]}", "[2,3]")?
+    assert_eval("{\"filter\":[{\"var\":\"integers\"},{\"%\":[{\"var\":\"\"},2]}]}", "{\"integers\":[1,2,3]}", "[1,3]")?
+
+    // map
+    assert_eval("{\"map\":[{\"var\":\"integers\"},{\"*\":[{\"var\":\"\"},2]}]}", "{\"integers\":[1,2,3]}", "[2,4,6]")?
+    assert_eval("{\"map\":[{\"var\":\"integers\"},{\"*\":[{\"var\":\"\"},2]}]}", "null", "[]")?
+    assert_eval("{\"map\":[{\"var\":\"desserts\"},{\"var\":\"qty\"}]}", "{\"desserts\":[{\"name\":\"a\",\"qty\":1},{\"name\":\"b\",\"qty\":2}]}", "[1,2]")?
+
+    // reduce
+    assert_eval("{\"reduce\":[{\"var\":\"integers\"},{\"+\":[{\"var\":\"current\"},{\"var\":\"accumulator\"}]},0]}", "{\"integers\":[1,2,3,4]}", "10")?
+    assert_eval("{\"reduce\":[{\"var\":\"integers\"},{\"+\":[{\"var\":\"current\"},{\"var\":\"accumulator\"}]},{\"var\":\"start\"}]}", "{\"integers\":[1,2,3,4],\"start\":59}", "69")?
+    assert_eval("{\"reduce\":[{\"var\":\"integers\"},{\"+\":[{\"var\":\"current\"},{\"var\":\"accumulator\"}]},0]}", "null", "0")?
+    assert_eval("{\"reduce\":[{\"var\":\"integers\"},{\"*\":[{\"var\":\"current\"},{\"var\":\"accumulator\"}]},1]}", "{\"integers\":[1,2,3,4]}", "24")?
+    assert_eval("{\"reduce\":[{\"var\":\"desserts\"},{\"+\":[{\"var\":\"accumulator\"},{\"var\":\"current.qty\"}]},0]}", "{\"desserts\":[{\"qty\":1},{\"qty\":2},{\"qty\":3}]}", "6")?
+
+    // all (empty array MUST be false per JSONLogic spec!)
+    assert_eval("{\"all\":[{\"var\":\"integers\"},{\">=\":[{\"var\":\"\"},1]}]}", "{\"integers\":[1,2,3]}", "true")?
+    assert_eval("{\"all\":[{\"var\":\"integers\"},{\"==\":[{\"var\":\"\"},1]}]}", "{\"integers\":[1,2,3]}", "false")?
+    assert_eval("{\"all\":[{\"var\":\"integers\"},{\"<\":[{\"var\":\"\"},1]}]}", "{\"integers\":[]}", "false")?
+    assert_eval("{\"all\":[{\"var\":\"items\"},{\">=\":[{\"var\":\"qty\"},1]}]}", "{\"items\":[]}", "false")?
+
+    // none (empty array -> true)
+    assert_eval("{\"none\":[{\"var\":\"integers\"},{\">=\":[{\"var\":\"\"},1]}]}", "{\"integers\":[1,2,3]}", "false")?
+    assert_eval("{\"none\":[{\"var\":\"integers\"},{\"<\":[{\"var\":\"\"},1]}]}", "{\"integers\":[1,2,3]}", "true")?
+    assert_eval("{\"none\":[{\"var\":\"integers\"},{\"<\":[{\"var\":\"\"},1]}]}", "{\"integers\":[]}", "true")?
+
+    // some (empty array -> false)
+    assert_eval("{\"some\":[{\"var\":\"integers\"},{\"==\":[{\"var\":\"\"},2]}]}", "{\"integers\":[1,2,3]}", "true")?
+    assert_eval("{\"some\":[{\"var\":\"integers\"},{\"<\":[{\"var\":\"\"},1]}]}", "{\"integers\":[1,2,3]}", "false")?
+    assert_eval("{\"some\":[{\"var\":\"integers\"},{\">=\":[{\"var\":\"\"},1]}]}", "{\"integers\":[]}", "false")?
+
+    // merge (including null skipping from datalogic-rs merge.json)
+    assert_eval("{\"merge\":[]}", "null", "[]")?
+    assert_eval("{\"merge\":[[1],[2],[3]]}", "null", "[1,2,3]")?
+    assert_eval("{\"merge\":[[1,2],[3]]}", "null", "[1,2,3]")?
+    assert_eval("{\"merge\":1}", "null", "[1]")?
+    assert_eval("{\"merge\":[1,[2]]}", "null", "[1,2]")?
+    assert_eval("{\"merge\":[[1,null,2],null,[3,null,4]]}", "null", "[1,2,3,4]")?
+    assert_eval("{\"merge\":[null,null]}", "null", "[]")?
+
+    // in (substring and array membership)
+    assert_eval("{\"in\":[\"Bart\",[\"Bart\",\"Homer\",\"Lisa\"]]}", "null", "true")?
+    assert_eval("{\"in\":[\"Milhouse\",[\"Bart\",\"Homer\",\"Lisa\"]]}", "null", "false")?
+    assert_eval("{\"in\":[\"Spring\",\"Springfield\"]}", "null", "true")?
+    assert_eval("{\"in\":[\"i\",\"team\"]}", "null", "false")?
+    assert_eval("{\"in\":[1,[\"1\",\"2\"]]}", "null", "false")?
+    assert_eval("{\"in\":[[1],[[1],[2]]]}", "null", "true")?
+
+    // Logic chaining pipeline (chained.json)
+    assert_eval(
+        "{\"max\":{\"map\":[{\"filter\":[{\"val\":\"people\"},{\"===\":[{\"val\":\"dept\"},\"Eng\"]}]},{\"val\":\"sal\"}]}}",
+        "{\"people\":[{\"dept\":\"Eng\",\"sal\":100},{\"dept\":\"Sales\",\"sal\":999},{\"dept\":\"Eng\",\"sal\":250}]}",
+        "250",
+    )?
+}
+
+test "spec: string operators (cat, substr including negative offsets & UTF-8) and type" {
+    assert_eval("{\"cat\":\"ice\"}", "null", "\"ice\"")?
+    assert_eval("{\"cat\":[\"ice\"]}", "null", "\"ice\"")?
+    assert_eval("{\"cat\":[\"ice\",\"cream\"]}", "null", "\"icecream\"")?
+    assert_eval("{\"cat\":[1,2]}", "null", "\"12\"")?
+    assert_eval("{\"cat\":[\"Robocop\",2]}", "null", "\"Robocop2\"")?
+    assert_eval("{\"cat\":[\"a\",null,true,false]}", "null", "\"atruefalse\"")?
+    assert_eval("{\"cat\":{\"merge\":[[\"Hello \"],[\"World\",\"!\"]]}}", "{}", "\"Hello World!\"")?
+
+    // substr official cases
+    assert_eval("{\"substr\":[\"jsonlogic\",4]}", "null", "\"logic\"")?
+    assert_eval("{\"substr\":[\"jsonlogic\",-5]}", "null", "\"logic\"")?
+    assert_eval("{\"substr\":[\"jsonlogic\",0,1]}", "null", "\"j\"")?
+    assert_eval("{\"substr\":[\"jsonlogic\",-1,1]}", "null", "\"c\"")?
+    assert_eval("{\"substr\":[\"jsonlogic\",4,5]}", "null", "\"logic\"")?
+    assert_eval("{\"substr\":[\"jsonlogic\",-5,5]}", "null", "\"logic\"")?
+    assert_eval("{\"substr\":[\"jsonlogic\",-5,-2]}", "null", "\"log\"")?
+    assert_eval("{\"substr\":[\"jsonlogic\",1,-5]}", "null", "\"son\"")?
+    // Multi-byte UTF-8 safety (never cuts a char boundary!)
+    assert_eval("{\"substr\":[\"café🚀ok\",3,2]}", "null", "\"é🚀\"")?
+    assert_eval("{\"substr\":[\"café🚀ok\",-3,-1]}", "null", "\"🚀o\"")?
+    assert_eval("{\"substr\":[\"abc\",-100,2]}", "null", "\"ab\"")?
+    assert_eval("{\"substr\":[\"abc\",100,5]}", "null", "\"\"")?
+
+    // type operator
+    assert_eval("{\"type\":null}", "null", "\"null\"")?
+    assert_eval("{\"type\":true}", "null", "\"boolean\"")?
+    assert_eval("{\"type\":42}", "null", "\"number\"")?
+    assert_eval("{\"type\":\"hi\"}", "null", "\"string\"")?
+    assert_eval("{\"type\":[[1,2]]}", "null", "\"array\"")?
+    assert_eval("{\"type\":{}}", "null", "\"object\"")?
+}
+
+test "spec: unknown operators rejected in strict mode and structured objects supported in templating mode" {
+    assert_eval_err("{\"UnknownOperator\":true}", "null")
+    assert_eval_err("{\"UnknownOperator\":true,\"UnknownOperator2\":true}", "null")
+    assert_eval_err("{\"+\":true,\"UnknownOperator2\":true}", "null")
+    assert_eval_err("{\"+\":true,\"-\":true}", "null")
+
+    // Structured object templating mode (preserve_structure: true)
+    let opts: CompileOptions = CompileOptions { max_depth: 128u64, preserve_structure: true }
+    let rule: CompiledLogic = compile_str_with_options(
+        "{\"sum\":{\"+\":[{\"var\":\"a\"},{\"var\":\"b\"}]},\"ok\":{\"==\":[1,1]},\"label\":\"x\"}",
+        opts,
+    )?
+    let out: std.json.Value = rule.eval_str("{\"a\":10,\"b\":20}")?
+    let want: std.json.Value = parse_json_or_err("{\"sum\":30,\"ok\":true,\"label\":\"x\"}")?
+    assert json_equal(out, want)
+}
