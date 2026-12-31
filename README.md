@@ -1,5 +1,9 @@
 # `json_logic` — Pure Blood JSONLogic Compiler, Evaluator, Optimizer & Trace Explainer
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/json-logic@v0.2.0 --name json_logic` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood `v0.0.26` implementation of [JSONLogic](https://jsonlogic.com/) and JSONLogic 2.0 extensions (`val`, `exists`, `??`, `type`, scope climbing, structured object templates), inspired by [`GoPlasmatic/datalogic-rs`](https://github.com/GoPlasmatic/datalogic-rs).
 
 - **100% Pure:** `caps: []`, `0 unsafe`, `0 extern service`, zero OS/disk I/O, zero external dependencies (uses `std` and `std.json` only).
@@ -19,7 +23,7 @@ Package {
     deps: [
         Dep {
             name: "json_logic"
-            source: .Git { url: "https://github.com/Blood-Libs/json-logic.git", tag: "v0.1.0" }
+            source: .Git { url: "https://github.com/Blood-Libs/json-logic.git", tag: "v0.2.0" }
             caps: []
         }
     ]
@@ -116,6 +120,27 @@ The following optional `datalogic-rs` extension families are intentionally out o
 - Temporal/ISO-8601 `datetime` and `duration` operators (`now`, `parse_date`, `format_date`, `date_diff`).
 - `tensor` numeric array operators, `flagd` fractional/semver operators, and `try`/`throw`/`switch`/`sort`/`slice`/`group_by`/`distinct` extension operators.
 - Common subexpression elimination (CSE) across repeated subtrees (the optimizer currently focuses on constant folding, dead-branch elimination, strength reduction, partial folding, and compaction).
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `datalogic-rs` 5.10.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`13765949243794240776`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 82-json-logic Benchmark Workload (JSONLogic Rule Compile & Multi-Context Evaluation)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.578 ms/call | 0.370 ms/call | Rust 1.56× faster |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 3216 KiB | 5316 KiB | -40% |
+| **Native ELF binary** (stripped release) | 525.6 KiB | 1605.1 KiB | -67% |
+| **Release build time** (cold) | 6.0s | 20.5s | 3.4× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.892 ms/call | 0.513 ms/call | Rust 1.74× faster |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 425.2 KiB / **155.4 KiB** | 1187.5 KiB / 281.3 KiB | -45% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 272.2 KiB / **118.5 KiB** | 1180.0 KiB / 306.3 KiB | -61% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=18 executed=18 passed=18 failed=0 skipped=0 refused=0` (1.22s) | — | 0 failed, 0 refused |
+
+> **Honest note:** Rust leads **1.56×** natively (`0.578 ms` vs `0.370 ms`) and Rust leads **1.74×** in WASM32 (-61% `Oz` gz), with `0 unsafe`, `caps: []`, -67% native ELF, and -40% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## Credits & License
 
