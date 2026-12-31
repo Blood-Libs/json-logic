@@ -177,9 +177,7 @@ pub fn Engine.eval_with_context(
     data: std.json.Value,
     mut ctx: EvalContext,
 ) -> std.json.Value fails { LogicError } {
-    provide { NoCustomOps } {
-        e.eval_with_context_and_service(compiled, data, mut ctx)?
-    }
+    eval_compiled_fast(e, compiled, data, mut ctx)?
 }
 
 /// Evaluates a pre-compiled rule against `data` with both `Engine` operators and a caller-provided `CustomOps` layer.
@@ -189,6 +187,12 @@ pub fn Engine.eval_with_context_and_service(
     data: std.json.Value,
     mut ctx: EvalContext,
 ) -> std.json.Value needs { CustomOps } fails { LogicError } {
+    if (compiled.fast_flags & FAST_FLAG_BUILT) != 0u32
+        && (compiled.fast_flags & FAST_FLAG_HAS_CUSTOM) == 0u32
+        && compiled.fast_nodes.len() == compiled.nodes.len()
+    {
+        return eval_compiled_fast(e, compiled, data, mut ctx)?
+    }
     let frames: Vec<ScopeFrame> = Vec.new<ScopeFrame>()
     eval_node(e, compiled, compiled.root, data, mut frames, mut ctx, 0u64)?
 }
@@ -315,7 +319,7 @@ priv fn step_str_seg(cur: std.json.Value, seg: str) -> Option<std.json.Value> {
     }
 }
 
-/// Walks a slice of pre-compiled `PathSeg`s starting from `start_val`.
+/// Walks a slice of pre-compiled `PathSeg`s starting from `start_val` without intermediate cloning.
 priv fn traverse_compiled_segs(
     c: CompiledLogic,
     seg_start: u64,
@@ -325,33 +329,21 @@ priv fn traverse_compiled_segs(
     if seg_len == 0u64 {
         return .Some(start_val.clone())
     }
-    let cur: std.json.Value = start_val.clone()
-    for i in 0u64..seg_len {
-        match step_path_seg(cur, c.segments[seg_start + i]) {
-            .Some(next) => cur = move next,
-            .None => return .None,
-        }
+    match traverse_segs_view(c, seg_start, seg_len, start_val) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
     }
-    .Some(cur)
 }
 
-/// Walks a dot-separated path string on `start_val` (empty string returns `start_val`).
+/// Walks a dot-separated path string on `start_val` (empty string returns `start_val`) without intermediate cloning.
 pub fn traverse_dotted_path(start_val: std.json.Value, path: str) -> Option<std.json.Value> {
     if path.len() == 0u64 {
         return .Some(start_val.clone())
     }
-    if !path.contains(".") {
-        return step_str_seg(start_val, path)
+    match traverse_dotted_view(start_val, path) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
     }
-    let parts: Vec<str> = path.split(".")
-    let cur: std.json.Value = start_val.clone()
-    for part in move parts {
-        match step_str_seg(cur, part) {
-            .Some(next) => cur = move next,
-            .None => return .None,
-        }
-    }
-    .Some(cur)
 }
 
 /// Walks a computed `var` path: prefers a literal dotted key in the top object first

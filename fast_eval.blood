@@ -1,0 +1,4957 @@
+/// Zero-copy stack-scoped fast evaluator for `CompiledLogic`.
+///
+/// Uses:
+/// - Stack-allocated `Scope` view chain (`parent: view Scope`) with zero heap `Vec` frame allocations.
+/// - Compact 32-byte `OwnedVal` with unboxed `i64` / `f64` / `bool` scalars (no intermediate number
+///   stringification/re-parsing) and zero-copy `buf<std.json.Value>` moves.
+/// - Direct primitive evaluators (`eval_num_coerce`, `eval_num_strict`, `eval_bool`) and zero-copy
+///   `try_borrow_node` so `var`/`val`/`map`/`filter`/`reduce`/`all`/`some`/`none`/`in`/`cat`/`substr`/
+///   `missing`/`missing_some` never deep-clone `root` or intermediate JSON containers.
+/// - Fused zero-clone `filter` -> `reduce` / `map` / quantifier index pipeline.
+namespace json_logic
+
+/// Compact 32-byte owned evaluation value with unboxed numeric/boolean scalars and zero `view` fields.
+priv enum OwnedVal {
+    Null,
+    Bool { v: bool },
+    Int { v: i64 },
+    Float { v: f64 },
+    Str { v: str },
+    List { items: buf<std.json.Value> },
+    Obj { v: buf<std.json.Value> },
+}
+
+/// Stack-allocated immutable lexical scope chain (zero heap allocations at any nesting depth).
+@derive(Copy)
+priv enum Scope {
+    Root { val: view std.json.Value },
+    Data {
+        val: view std.json.Value,
+        index: Option<u64>,
+        key: Option<view str>,
+        parent: view Scope,
+    },
+    Reduce {
+        current: view std.json.Value,
+        acc: view OwnedVal,
+        parent: view Scope,
+    },
+}
+
+/// Zero-copy lookup outcome for static `var` / `val` resolution on a `Scope`.
+@derive(Copy)
+priv enum VarLookup {
+    HitView { v: view std.json.Value },
+    HitOwned { v: view OwnedVal },
+    HitReduceObj,
+    Miss,
+}
+
+// --- Core Entry Point ---
+
+/// Evaluates `c` against `root` on `e` using the zero-copy fast engine (no `CustomOps` service overhead).
+pub fn eval_compiled_fast(
+    e: Engine,
+    c: CompiledLogic,
+    root: std.json.Value,
+    mut ctx: EvalContext,
+) -> std.json.Value fails { LogicError } {
+    if c.nodes.is_empty() {
+        return .Null
+    }
+    if (c.fast_flags & FAST_FLAG_BUILT) == 0u32 || c.fast_nodes.len() != c.nodes.len() {
+        let (fast_nodes, fast_flags, dot_hints): (Vec<FastNode>, u32, Vec<DotHint>) = build_fast_plan(c.nodes, c.children, c.segments)
+        let built: CompiledLogic = CompiledLogic {
+            nodes: c.nodes.clone(),
+            children: c.children.clone(),
+            segments: c.segments.clone(),
+            obj_keys: c.obj_keys.clone(),
+            root: c.root,
+            fast_nodes,
+            fast_flags,
+            dot_hints,
+        }
+        let sc: Scope = .Root { val: root }
+        let res: OwnedVal = eval_owned(e, built, built.root, sc, mut ctx, 0u64)?
+        return owned_to_json(move res)
+    }
+    let sc: Scope = .Root { val: root }
+    let res: OwnedVal = eval_owned(e, c, c.root, sc, mut ctx, 0u64)?
+    owned_to_json(move res)
+}
+
+// --- Step/Depth Meter & Value Conversions ---
+
+@inline
+priv fn fast_enter(mut ctx: EvalContext, depth: u64) fails { LogicError } {
+    if depth > ctx.limits.max_depth {
+        fail LogicError.MaxDepthExceeded { limit: ctx.limits.max_depth }
+    }
+    if ctx.steps >= ctx.limits.max_steps {
+        ctx.steps = ctx.limits.max_steps
+        fail LogicError.MaxStepsExceeded { limit: ctx.limits.max_steps }
+    }
+    ctx.steps = ctx.steps + 1u64
+}
+
+@inline
+priv fn owned_to_json(move ov: OwnedVal) -> std.json.Value {
+    match move ov {
+        .Null => .Null,
+        .Bool { v } => .Bool { value: v },
+        .Int { v } => std.json.Value.from_i64(v),
+        .Float { v } => value_from_f64_clean(v),
+        .Str { v } => .Str { value: v },
+        .List { items } => .List { items },
+        .Obj { v } => {
+            let bv: buf<std.json.Value> = move v
+            bv.pop()
+        },
+    }
+}
+
+priv fn owned_to_json_cloned(ov: OwnedVal) -> std.json.Value {
+    match ov {
+        .Null => .Null,
+        .Bool { v } => .Bool { value: v },
+        .Int { v } => std.json.Value.from_i64(v),
+        .Float { v } => value_from_f64_clean(v),
+        .Str { v } => .Str { value: v.clone() },
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            out.reserve(items.len())
+            for i in 0u64..items.len() {
+                out.push(items.get(i).clone())
+            }
+            .List { items: out }
+        },
+        .Obj { v } => v.get(0u64).clone(),
+    }
+}
+
+priv fn clone_owned_val(ov: OwnedVal) -> OwnedVal {
+    match ov {
+        .Null => .Null,
+        .Bool { v } => .Bool { v },
+        .Int { v } => .Int { v },
+        .Float { v } => .Float { v },
+        .Str { v } => .Str { v: v.clone() },
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            out.reserve(items.len())
+            for i in 0u64..items.len() {
+                out.push(items.get(i).clone())
+            }
+            .List { items: out }
+        },
+        .Obj { v } => .Obj { v: std.buf.one<std.json.Value>(v.get(0u64).clone()) },
+    }
+}
+
+@inline
+priv fn json_view_to_owned(v: std.json.Value) -> OwnedVal {
+    match v {
+        .Null => .Null,
+        .Bool { value } => .Bool { v: value },
+        .Str { value } => .Str { v: value.clone() },
+        .Number { value } => match parse_json_num(value.text) {
+            .Int { v: iv } => .Int { v: iv },
+            .Float { v: fv } => .Float { v: fv },
+            .NotNum => .Obj { v: std.buf.one<std.json.Value>(v.clone()) },
+        },
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            out.reserve(items.len())
+            for i in 0u64..items.len() {
+                out.push(items.get(i).clone())
+            }
+            .List { items: out }
+        },
+        .Object { .. } => .Obj { v: std.buf.one<std.json.Value>(v.clone()) },
+    }
+}
+
+@inline
+priv fn json_move_to_owned(move v: std.json.Value) -> OwnedVal {
+    match move v {
+        .Null => .Null,
+        .Bool { value } => .Bool { v: value },
+        .Str { value } => .Str { v: value },
+        .Number { value } => match parse_json_num(value.text) {
+            .Int { v: iv } => .Int { v: iv },
+            .Float { v: fv } => .Float { v: fv },
+            .NotNum => .Obj { v: std.buf.one<std.json.Value>(.Number { value }) },
+        },
+        .List { items } => .List { items },
+        .Object { keys, values } => .Obj { v: std.buf.one<std.json.Value>(.Object { keys, values }) },
+    }
+}
+
+@inline
+priv fn owned_is_truthy(ov: OwnedVal, mode: TruthinessMode) -> bool {
+    match mode {
+        .Standard => match ov {
+            .Null => false,
+            .Bool { v } => v,
+            .Int { v } => v != 0i64,
+            .Float { v } => v != 0.0f64 && !std.f64.is_nan(v),
+            .Str { v } => v.len() > 0u64,
+            .List { items } => items.len() > 0u64,
+            .Obj { v } => is_truthy_with(v.get(0u64), .Standard),
+        },
+        .JsObjectTruthy => match ov {
+            .Null => false,
+            .Bool { v } => v,
+            .Int { v } => v != 0i64,
+            .Float { v } => v != 0.0f64 && !std.f64.is_nan(v),
+            .Str { v } => v.len() > 0u64,
+            .List { items } => items.len() > 0u64,
+            .Obj { v } => is_truthy_with(v.get(0u64), .JsObjectTruthy),
+        },
+        .StrictBoolean => match ov {
+            .Null => false,
+            .Bool { v } => v,
+            _ => true,
+        },
+    }
+}
+
+@inline
+priv fn owned_to_num_coerce(ov: OwnedVal) -> NumVal {
+    match ov {
+        .Int { v } => .Int { v },
+        .Float { v } => .Float { v },
+        .Bool { v } => .Int { v: if v { 1i64 } else { 0i64 } },
+        .Null => .Int { v: 0i64 },
+        .Str { v } => parse_str_to_num(v),
+        .List { .. } => .NotNum,
+        .Obj { v } => coerce_json_to_num(v.get(0u64)),
+    }
+}
+
+@inline
+priv fn owned_to_num_strict(ov: OwnedVal) -> NumVal {
+    match ov {
+        .Int { v } => .Int { v },
+        .Float { v } => .Float { v },
+        .Obj { v } => match v.get(0u64) {
+            .Number { value } => parse_json_num(value.text),
+            _ => .NotNum,
+        },
+        _ => .NotNum,
+    }
+}
+
+@inline
+priv fn json_view_to_num_strict(v: std.json.Value) -> NumVal {
+    match v {
+        .Number { value } => parse_json_num(value.text),
+        _ => .NotNum,
+    }
+}
+
+@inline
+priv fn lit_str_view(c: CompiledLogic, node_id: u64) -> view str from { c } {
+    match c.nodes[node_id] {
+        .Literal { value } => match value {
+            .Str { value: s } => s,
+            _ => "",
+        },
+        _ => "",
+    }
+}
+
+@inline
+priv fn lit_val_view(c: CompiledLogic, node_id: u64) -> view std.json.Value from { c } {
+    match c.nodes[node_id] {
+        .Literal { value } => value,
+        _ => match c.nodes[0u64] {
+            .Literal { value } => value,
+            _ => {
+                // Unreachable when called on LitStr / LitOther node_id
+                match c.nodes[node_id] {
+                    .Literal { value } => value,
+                    _ => unreachable_lit_fallback(c, node_id),
+                }
+            },
+        },
+    }
+}
+
+@cold
+priv fn unreachable_lit_fallback(c: CompiledLogic, node_id: u64) -> view std.json.Value from { c } {
+    match c.nodes[node_id] {
+        .Literal { value } => value,
+        _ => unreachable_lit_fallback(c, node_id),
+    }
+}
+
+// --- Zero-Copy Path & Scope Resolution ---
+
+@inline
+priv fn step_seg_view(cur: std.json.Value, seg: PathSeg) -> Option<view std.json.Value> {
+    match cur {
+        .Object { .. } => match seg {
+            .Field { key } => cur.get_view(key),
+            .FieldOrIndex { key, .. } => cur.get_view(key),
+        },
+        .List { .. } => match seg {
+            .FieldOrIndex { idx, .. } => cur.at_view(idx),
+            .Field { .. } => .None,
+        },
+        _ => .None,
+    }
+}
+
+@inline
+priv fn step_str_view(cur: std.json.Value, seg: str) -> Option<view std.json.Value> {
+    match cur {
+        .Object { .. } => cur.get_view(seg),
+        .List { .. } => match parse_array_index(seg) {
+            .Some(idx) => cur.at_view(idx),
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+@inline
+priv fn step_seg_owned_view(ov: OwnedVal, seg: PathSeg) -> Option<view std.json.Value> from { ov } {
+    match ov {
+        .List { items } => match seg {
+            .FieldOrIndex { idx, .. } => if idx < items.len() { .Some(items.get(idx)) } else { .None },
+            .Field { .. } => .None,
+        },
+        .Obj { v } => step_seg_view(v.get(0u64), seg),
+        _ => .None,
+    }
+}
+
+@inline
+priv fn step_str_owned_view(ov: OwnedVal, seg: str) -> Option<view std.json.Value> from { ov } {
+    match ov {
+        .List { items } => match parse_array_index(seg) {
+            .Some(idx) => if idx < items.len() { .Some(items.get(idx)) } else { .None },
+            .None => .None,
+        },
+        .Obj { v } => step_str_view(v.get(0u64), seg),
+        _ => .None,
+    }
+}
+
+@inline
+priv fn traverse_segs_view(
+    c: CompiledLogic,
+    seg_start: u64,
+    seg_len: u64,
+    start: std.json.Value,
+) -> Option<view std.json.Value> from { start } {
+    let cur: view std.json.Value = start
+    for i in 0u64..seg_len {
+        match step_seg_view(cur, c.segments[seg_start + i]) {
+            .Some(next) => cur = next,
+            .None => return .None,
+        }
+    }
+    .Some(cur)
+}
+
+@overflow(wrap)
+priv fn traverse_dotted_view(start: std.json.Value, path: str) -> Option<view std.json.Value> from { start } {
+    let bs: [u8] = path
+    let n: u64 = bs.len()
+    if n == 0u64 {
+        return .Some(start)
+    }
+    let cur: view std.json.Value = start
+    let seg_start: u64 = 0u64
+    for i in 0u64..n {
+        if bs[i] == 46u8 {
+            let seg: view str = path[seg_start..i]
+            match step_str_view(cur, seg) {
+                .Some(next) => cur = next,
+                .None => return .None,
+            }
+            seg_start = i + 1u64
+        }
+    }
+    let tail: view str = path[seg_start..n]
+    step_str_view(cur, tail)
+}
+
+@overflow(wrap)
+priv fn traverse_dotted_owned_view(ov: OwnedVal, path: str) -> Option<view std.json.Value> from { ov } {
+    let bs: [u8] = path
+    let n: u64 = bs.len()
+    if n == 0u64 {
+        return .None
+    }
+    let first_dot: u64 = n
+    for i in 0u64..n {
+        if bs[i] == 46u8 {
+            first_dot = i
+            break
+        }
+    }
+    let head: view str = path[0u64..first_dot]
+    let cur: view std.json.Value = match step_str_owned_view(ov, head) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if first_dot >= n {
+        return .Some(cur)
+    }
+    traverse_dotted_view(cur, path[(first_dot + 1u64)..n])
+}
+
+@inline
+priv fn climb_scope(scope: Scope, level: u64) -> view Scope {
+    if level == 0u64 {
+        return scope
+    }
+    let rem: u64 = (level + 1u64) / 2u64
+    let cur: view Scope = scope
+    while rem > 0u64 {
+        match cur {
+            .Root { .. } => return cur,
+            .Data { parent, .. } => { cur = parent; rem = rem - 1u64 },
+            .Reduce { parent, .. } => { cur = parent; rem = rem - 1u64 },
+        }
+    }
+    cur
+}
+
+priv fn resolve_meta_scope(scope: Scope, level: u64, meta: MetaHint) -> OwnedVal {
+    if level == 0u64 || (level % 2u64) == 0u64 {
+        return .Null
+    }
+    let rem: u64 = (level - 1u64) / 2u64
+    let cur: view Scope = scope
+    while rem > 0u64 {
+        match cur {
+            .Root { .. } => return .Null,
+            .Data { parent, .. } => { cur = parent; rem = rem - 1u64 },
+            .Reduce { parent, .. } => { cur = parent; rem = rem - 1u64 },
+        }
+    }
+    match cur {
+        .Data { index, key, .. } => match meta {
+            .Index => match index {
+                .Some(idx) => .Int { v: idx.to_i64() },
+                .None => .Null,
+            },
+            .Key => match key {
+                .Some(k) => .Str { v: k.to_owned() },
+                .None => .Null,
+            },
+            .None => .Null,
+        },
+        .Root { .. } | .Reduce { .. } => .Null,
+    }
+}
+
+@inline
+priv fn resolve_var_self(scope: Scope) -> VarLookup from { scope } {
+    match scope {
+        .Root { val } => .HitView { v: val },
+        .Data { val, .. } => .HitView { v: val },
+        .Reduce { .. } => .HitReduceObj,
+    }
+}
+
+@inline
+priv fn resolve_var1(c: CompiledLogic, seg_idx: u64, reduce_slot: u8, scope: Scope) -> VarLookup from { scope } {
+    match scope {
+        .Root { val } => match step_seg_view(val, c.segments[seg_idx]) {
+            .Some(v) => .HitView { v },
+            .None => .Miss,
+        },
+        .Data { val, .. } => match step_seg_view(val, c.segments[seg_idx]) {
+            .Some(v) => .HitView { v },
+            .None => .Miss,
+        },
+        .Reduce { current, acc, .. } => {
+            if reduce_slot == 1u8 {
+                .HitView { v: current }
+            } else if reduce_slot == 2u8 {
+                .HitOwned { v: acc }
+            } else {
+                .Miss
+            }
+        },
+    }
+}
+
+@inline
+priv fn resolve_var2(c: CompiledLogic, seg0: u64, seg1: u64, reduce_slot: u8, scope: Scope) -> VarLookup from { scope } {
+    match scope {
+        .Root { val } => match step_seg_view(val, c.segments[seg0]) {
+            .Some(mid) => match step_seg_view(mid, c.segments[seg1]) {
+                .Some(v) => .HitView { v },
+                .None => .Miss,
+            },
+            .None => .Miss,
+        },
+        .Data { val, .. } => match step_seg_view(val, c.segments[seg0]) {
+            .Some(mid) => match step_seg_view(mid, c.segments[seg1]) {
+                .Some(v) => .HitView { v },
+                .None => .Miss,
+            },
+            .None => .Miss,
+        },
+        .Reduce { current, acc, .. } => {
+            if reduce_slot == 1u8 {
+                match step_seg_view(current, c.segments[seg1]) {
+                    .Some(v) => .HitView { v },
+                    .None => .Miss,
+                }
+            } else if reduce_slot == 2u8 {
+                match step_seg_owned_view(acc, c.segments[seg1]) {
+                    .Some(v) => .HitView { v },
+                    .None => .Miss,
+                }
+            } else {
+                .Miss
+            }
+        },
+    }
+}
+
+priv fn resolve_var_gen(c: CompiledLogic, node_id: u64, scope: Scope) -> VarLookup from { scope } {
+    match c.nodes[node_id] {
+        .VarLit { seg_start, seg_len, scope_level, .. } => {
+            let target: view Scope = climb_scope(scope, scope_level)
+            if seg_len == 0u64 {
+                return resolve_var_self(target)
+            }
+            match target {
+                .Root { val } => match traverse_segs_view(c, seg_start, seg_len, val) {
+                    .Some(v) => .HitView { v },
+                    .None => .Miss,
+                },
+                .Data { val, .. } => match traverse_segs_view(c, seg_start, seg_len, val) {
+                    .Some(v) => .HitView { v },
+                    .None => .Miss,
+                },
+                .Reduce { current, acc, .. } => {
+                    let k0: view str = match c.segments[seg_start] {
+                        .Field { key } => key,
+                        .FieldOrIndex { key, .. } => key,
+                    }
+                    if k0 == "current" {
+                        if seg_len == 1u64 {
+                            return .HitView { v: current }
+                        }
+                        return match traverse_segs_view(c, seg_start + 1u64, seg_len - 1u64, current) {
+                            .Some(v) => .HitView { v },
+                            .None => .Miss,
+                        }
+                    }
+                    if k0 == "accumulator" {
+                        if seg_len == 1u64 {
+                            return .HitOwned { v: acc }
+                        }
+                        return match step_seg_owned_view(acc, c.segments[seg_start + 1u64]) {
+                            .Some(mid) => match traverse_segs_view(c, seg_start + 2u64, seg_len - 2u64, mid) {
+                                .Some(v) => .HitView { v },
+                                .None => .Miss,
+                            },
+                            .None => .Miss,
+                        }
+                    }
+                    .Miss
+                },
+            }
+        },
+        _ => .Miss,
+    }
+}
+
+priv fn var_raw_path(c: CompiledLogic, node_id: u64) -> str {
+    match c.nodes[node_id] {
+        .VarLit { raw_path, .. } => raw_path.clone(),
+        _ => "",
+    }
+}
+
+priv fn scope_to_json_owned(scope: Scope) -> std.json.Value {
+    match scope {
+        .Root { val } => val.to_owned(),
+        .Data { val, .. } => val.to_owned(),
+        .Reduce { current, acc, .. } => {
+            let ob: std.json.ObjectBuilder = std.json.object()
+            ob.push("current", current.to_owned())
+            ob.push("accumulator", owned_to_json_cloned(acc))
+            ob.finish()
+        },
+    }
+}
+
+priv fn scope_to_owned_val(scope: Scope) -> OwnedVal {
+    match scope {
+        .Root { val } => json_view_to_owned(val),
+        .Data { val, .. } => json_view_to_owned(val),
+        .Reduce { current, acc, .. } => {
+            let ob: std.json.ObjectBuilder = std.json.object()
+            ob.push("current", current.to_owned())
+            ob.push("accumulator", owned_to_json_cloned(acc))
+            .Obj { v: std.buf.one<std.json.Value>(ob.finish()) }
+        },
+    }
+}
+
+priv fn lookup_to_owned(
+    e: Engine,
+    c: CompiledLogic,
+    hit: VarLookup,
+    default_node: Option<u64>,
+    node_id: u64,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    match hit {
+        .HitView { v } => json_view_to_owned(v),
+        .HitOwned { v } => clone_owned_val(v),
+        .HitReduceObj => scope_to_owned_val(scope),
+        .Miss => match default_node {
+            .Some(def_id) => eval_owned(e, c, def_id, scope, mut ctx, depth + 1u64)?,
+            .None => match ctx.config.missing_var {
+                .ReturnNull => .Null,
+                .Error => fail LogicError.VariableNotFound { path: var_raw_path(c, node_id) },
+            },
+        },
+    }
+}
+
+/// Attempts to borrow a `VarLit` or `Literal` node directly as a `VarLookup` with zero clones.
+/// Pure read-only (never touches `ctx`); caller must call `fast_enter(mut ctx, depth)?` on `.Some`.
+@inline
+priv fn try_borrow_node(
+    c: CompiledLogic,
+    id: u64,
+    scope: Scope,
+    missing_is_null: bool,
+) -> Option<VarLookup> from { c, scope } {
+    if id >= c.fast_nodes.len() {
+        return .None
+    }
+    match c.fast_nodes[id] {
+        .LitStr { node_id, .. } | .LitOther { node_id } => {
+            .Some(.HitView { v: lit_val_view(c, node_id) })
+        },
+        .VarSelf { default_node, .. } => {
+            if default_node.is_none() && missing_is_null {
+                return .Some(resolve_var_self(scope))
+            }
+            .None
+        },
+        .Var1 { seg_idx, default_node, reduce_slot, .. } => {
+            if default_node.is_none() && missing_is_null {
+                return .Some(resolve_var1(c, seg_idx, reduce_slot, scope))
+            }
+            .None
+        },
+        .Var2 { seg0, seg1, default_node, reduce_slot, .. } => {
+            if default_node.is_none() && missing_is_null {
+                return .Some(resolve_var2(c, seg0, seg1, reduce_slot, scope))
+            }
+            .None
+        },
+        .VarGen { node_id } => match c.nodes[node_id] {
+            .VarLit { default_node, meta, .. } => {
+                if default_node.is_none() && (meta is .None) && missing_is_null {
+                    return .Some(resolve_var_gen(c, node_id, scope))
+                }
+                .None
+            },
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+@inline
+priv fn has_hinted_path_scope(scope: Scope, path: str, dot_pos: u64, dot_kind: u8) -> bool {
+    match scope {
+        .Root { val } => {
+            if dot_kind == 0u8 {
+                if path.len() == 0u64 { return true }
+                return step_str_view(val, path).is_some()
+            }
+            if dot_kind == 1u8 {
+                return match step_str_view(val, path[0u64..dot_pos]) {
+                    .Some(mid) => step_str_view(mid, path[(dot_pos + 1u64)..path.len()]).is_some(),
+                    .None => false,
+                }
+            }
+            traverse_dotted_view(val, path).is_some()
+        },
+        .Data { val, .. } => {
+            if dot_kind == 0u8 {
+                if path.len() == 0u64 { return true }
+                return step_str_view(val, path).is_some()
+            }
+            if dot_kind == 1u8 {
+                return match step_str_view(val, path[0u64..dot_pos]) {
+                    .Some(mid) => step_str_view(mid, path[(dot_pos + 1u64)..path.len()]).is_some(),
+                    .None => false,
+                }
+            }
+            traverse_dotted_view(val, path).is_some()
+        },
+        .Reduce { .. } => has_dotted_path_scope(scope, path),
+    }
+}
+
+priv fn has_dotted_path_scope(scope: Scope, path: str) -> bool {
+    match scope {
+        .Root { val } => traverse_dotted_view(val, path).is_some(),
+        .Data { val, .. } => traverse_dotted_view(val, path).is_some(),
+        .Reduce { current, acc, .. } => {
+            let n: u64 = path.len()
+            if n == 0u64 || path == "current" || path == "accumulator" {
+                return true
+            }
+            if path.starts_with("current.") {
+                return traverse_dotted_view(current, path[8u64..n]).is_some()
+            }
+            if path.starts_with("accumulator.") {
+                return traverse_dotted_owned_view(acc, path[12u64..n]).is_some()
+            }
+            false
+        },
+    }
+}
+
+priv fn resolve_dotted_scope_owned(scope: Scope, path: str) -> Option<OwnedVal> {
+    match scope {
+        .Root { val } => match traverse_dotted_view(val, path) {
+            .Some(v) => .Some(json_view_to_owned(v)),
+            .None => .None,
+        },
+        .Data { val, .. } => match traverse_dotted_view(val, path) {
+            .Some(v) => .Some(json_view_to_owned(v)),
+            .None => .None,
+        },
+        .Reduce { current, acc, .. } => {
+            let n: u64 = path.len()
+            if n == 0u64 {
+                return .Some(scope_to_owned_val(scope))
+            }
+            if path == "current" {
+                return .Some(json_view_to_owned(current))
+            }
+            if path == "accumulator" {
+                return .Some(clone_owned_val(acc))
+            }
+            if path.starts_with("current.") {
+                return match traverse_dotted_view(current, path[8u64..n]) {
+                    .Some(v) => .Some(json_view_to_owned(v)),
+                    .None => .None,
+                }
+            }
+            if path.starts_with("accumulator.") {
+                return match traverse_dotted_owned_view(acc, path[12u64..n]) {
+                    .Some(v) => .Some(json_view_to_owned(v)),
+                    .None => .None,
+                }
+            }
+            .None
+        },
+    }
+}
+
+// --- Checked Integer Helpers (Zero try/catch on Fast Path) ---
+
+@inline @overflow(wrap)
+priv fn fast_add_i64(x: i64, y: i64) -> NumVal {
+    let s: i64 = x + y
+    if ((x ^ s) & (y ^ s)) < 0i64 {
+        .Float { v: x.to_f64() + y.to_f64() }
+    } else {
+        .Int { v: s }
+    }
+}
+
+@inline @overflow(wrap)
+priv fn fast_sub_i64(x: i64, y: i64) -> NumVal {
+    let d: i64 = x - y
+    if ((x ^ y) & (x ^ d)) < 0i64 {
+        .Float { v: x.to_f64() - y.to_f64() }
+    } else {
+        .Int { v: d }
+    }
+}
+
+@cold
+priv fn slow_mul_i64(x: i64, y: i64) -> NumVal {
+    try {
+        .Int { v: std.i64.checked_mul(x, y)? }
+    } catch {
+        std.Overflow { .. } => .Float { v: x.to_f64() * y.to_f64() },
+    }
+}
+
+@inline @overflow(wrap)
+priv fn fast_mul_i64(x: i64, y: i64) -> NumVal {
+    // Any two i32-range numbers have |x*y| <= 2^62 < i64.MAX (zero overflow possible!)
+    if x >= -2147483648i64 && x <= 2147483647i64 && y >= -2147483648i64 && y <= 2147483647i64 {
+        .Int { v: x * y }
+    } else {
+        slow_mul_i64(x, y)
+    }
+}
+
+@inline @overflow(wrap)
+priv fn try_add_i64(x: i64, y: i64) -> Option<i64> {
+    let s: i64 = x + y
+    if ((x ^ s) & (y ^ s)) < 0i64 { .None } else { .Some(s) }
+}
+
+@inline @overflow(wrap)
+priv fn try_sub_i64(x: i64, y: i64) -> Option<i64> {
+    let d: i64 = x - y
+    if ((x ^ y) & (x ^ d)) < 0i64 { .None } else { .Some(d) }
+}
+
+@cold
+priv fn slow_try_mul_i64(x: i64, y: i64) -> Option<i64> {
+    try {
+        .Some(std.i64.checked_mul(x, y)?)
+    } catch {
+        std.Overflow { .. } => .None,
+    }
+}
+
+@inline @overflow(wrap)
+priv fn try_mul_i64(x: i64, y: i64) -> Option<i64> {
+    if x >= -2147483648i64 && x <= 2147483647i64 && y >= -2147483648i64 && y <= 2147483647i64 {
+        .Some(x * y)
+    } else {
+        slow_try_mul_i64(x, y)
+    }
+}
+
+@inline
+priv fn try_i64_binop(op: OpKind, x: i64, y: i64) -> Option<i64> {
+    match op {
+        .Add => try_add_i64(x, y),
+        .Sub => try_sub_i64(x, y),
+        .Mul => try_mul_i64(x, y),
+        _ => .None,
+    }
+}
+
+@inline
+priv fn seg_key_view(seg: PathSeg) -> view str {
+    match seg {
+        .Field { key } => key,
+        .FieldOrIndex { key, .. } => key,
+    }
+}
+
+// --- Direct Numeric Evaluator (`eval_num_coerce` / `eval_num_strict`) ---
+
+priv fn eval_num_coerce(
+    e: Engine,
+    c: CompiledLogic,
+    id: u64,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> NumVal fails { LogicError } {
+    fast_enter(mut ctx, depth)?
+    if id >= c.fast_nodes.len() {
+        return .Int { v: 0i64 }
+    }
+    match c.fast_nodes[id] {
+        .LitInt { v } => .Int { v },
+        .LitFloat { v } => .Float { v },
+        .LitNull => .Int { v: 0i64 },
+        .LitBool { v } => .Int { v: if v { 1i64 } else { 0i64 } },
+        .LitStr { node_id, .. } => parse_str_to_num(lit_str_view(c, node_id)),
+        .LitOther { .. } => .NotNum,
+        .VarSelf { default_node, node_id } => {
+            match resolve_var_self(scope) {
+                .HitView { v } => coerce_json_to_num(v),
+                .HitOwned { v } => owned_to_num_coerce(v),
+                .HitReduceObj => .NotNum,
+                .Miss => eval_var_miss_num(e, c, default_node, node_id, scope, mut ctx, depth)?,
+            }
+        },
+        .Var1 { seg_idx, default_node, reduce_slot, node_id } => {
+            match resolve_var1(c, seg_idx, reduce_slot, scope) {
+                .HitView { v } => coerce_json_to_num(v),
+                .HitOwned { v } => owned_to_num_coerce(v),
+                .HitReduceObj => .NotNum,
+                .Miss => eval_var_miss_num(e, c, default_node, node_id, scope, mut ctx, depth)?,
+            }
+        },
+        .Var2 { seg0, seg1, default_node, reduce_slot, node_id } => {
+            match resolve_var2(c, seg0, seg1, reduce_slot, scope) {
+                .HitView { v } => coerce_json_to_num(v),
+                .HitOwned { v } => owned_to_num_coerce(v),
+                .HitReduceObj => .NotNum,
+                .Miss => eval_var_miss_num(e, c, default_node, node_id, scope, mut ctx, depth)?,
+            }
+        },
+        .Arith2 { op, lhs, rhs } => {
+            if op is .Add | .Sub | .Mul | .Div | .Mod {
+                return eval_arith2_num(e, c, op, lhs, rhs, scope, mut ctx, depth, true)?
+            }
+            if op is .Min | .Max {
+                return eval_extremum2_num(e, c, op is .Max, lhs, rhs, scope, mut ctx, depth)?
+            }
+            .NotNum
+        },
+        _ => {
+            let ov: OwnedVal = eval_owned_entered(e, c, id, scope, mut ctx, depth)?
+            owned_to_num_coerce(ov)
+        },
+    }
+}
+
+priv fn eval_var_miss_num(
+    e: Engine,
+    c: CompiledLogic,
+    default_node: Option<u64>,
+    node_id: u64,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> NumVal fails { LogicError } {
+    match default_node {
+        .Some(def_id) => eval_num_coerce(e, c, def_id, scope, mut ctx, depth + 1u64)?,
+        .None => match ctx.config.missing_var {
+            .ReturnNull => .Int { v: 0i64 },
+            .Error => fail LogicError.VariableNotFound { path: var_raw_path(c, node_id) },
+        },
+    }
+}
+
+priv fn eval_num_strict(
+    e: Engine,
+    c: CompiledLogic,
+    id: u64,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> NumVal fails { LogicError } {
+    fast_enter(mut ctx, depth)?
+    if id >= c.fast_nodes.len() {
+        return .NotNum
+    }
+    match c.fast_nodes[id] {
+        .LitInt { v } => .Int { v },
+        .LitFloat { v } => .Float { v },
+        .LitNull | .LitBool { .. } | .LitStr { .. } | .LitOther { .. } => .NotNum,
+        .VarSelf { default_node, node_id } => match resolve_var_self(scope) {
+            .HitView { v } => json_view_to_num_strict(v),
+            .HitOwned { v } => owned_to_num_strict(v),
+            .HitReduceObj => .NotNum,
+            .Miss => match default_node {
+                .Some(def_id) => eval_num_strict(e, c, def_id, scope, mut ctx, depth + 1u64)?,
+                .None => match ctx.config.missing_var {
+                    .ReturnNull => .NotNum,
+                    .Error => fail LogicError.VariableNotFound { path: var_raw_path(c, node_id) },
+                },
+            },
+        },
+        .Var1 { seg_idx, default_node, reduce_slot, node_id } => match resolve_var1(c, seg_idx, reduce_slot, scope) {
+            .HitView { v } => json_view_to_num_strict(v),
+            .HitOwned { v } => owned_to_num_strict(v),
+            .HitReduceObj => .NotNum,
+            .Miss => match default_node {
+                .Some(def_id) => eval_num_strict(e, c, def_id, scope, mut ctx, depth + 1u64)?,
+                .None => match ctx.config.missing_var {
+                    .ReturnNull => .NotNum,
+                    .Error => fail LogicError.VariableNotFound { path: var_raw_path(c, node_id) },
+                },
+            },
+        },
+        .Var2 { seg0, seg1, default_node, reduce_slot, node_id } => match resolve_var2(c, seg0, seg1, reduce_slot, scope) {
+            .HitView { v } => json_view_to_num_strict(v),
+            .HitOwned { v } => owned_to_num_strict(v),
+            .HitReduceObj => .NotNum,
+            .Miss => match default_node {
+                .Some(def_id) => eval_num_strict(e, c, def_id, scope, mut ctx, depth + 1u64)?,
+                .None => match ctx.config.missing_var {
+                    .ReturnNull => .NotNum,
+                    .Error => fail LogicError.VariableNotFound { path: var_raw_path(c, node_id) },
+                },
+            },
+        },
+        .Arith2 { op, lhs, rhs } => {
+            if op is .Add | .Sub | .Mul | .Div | .Mod {
+                return eval_arith2_num(e, c, op, lhs, rhs, scope, mut ctx, depth, false)?
+            }
+            if op is .Min | .Max {
+                return eval_extremum2_num(e, c, op is .Max, lhs, rhs, scope, mut ctx, depth)?
+            }
+            .NotNum
+        },
+        _ => {
+            let ov: OwnedVal = eval_owned_entered(e, c, id, scope, mut ctx, depth)?
+            owned_to_num_strict(ov)
+        },
+    }
+}
+
+// --- Direct Boolean / Truthiness Evaluator (`eval_bool`) ---
+
+priv fn eval_bool(
+    e: Engine,
+    c: CompiledLogic,
+    id: u64,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> bool fails { LogicError } {
+    fast_enter(mut ctx, depth)?
+    if id >= c.fast_nodes.len() {
+        return false
+    }
+    match c.fast_nodes[id] {
+        .LitNull => false,
+        .LitBool { v } => v,
+        .LitInt { v } => (ctx.config.truthiness is .StrictBoolean) || v != 0i64,
+        .LitFloat { v } => (ctx.config.truthiness is .StrictBoolean) || (v != 0.0f64 && !std.f64.is_nan(v)),
+        .LitStr { node_id, .. } => (ctx.config.truthiness is .StrictBoolean) || lit_str_view(c, node_id).len() > 0u64,
+        .LitOther { node_id } => is_truthy_with(lit_val_view(c, node_id), ctx.config.truthiness),
+        .VarSelf { default_node, node_id } => {
+            match resolve_var_self(scope) {
+                .HitView { v } => is_truthy_with(v, ctx.config.truthiness),
+                .HitOwned { v } => owned_is_truthy(v, ctx.config.truthiness),
+                .HitReduceObj => true,
+                .Miss => eval_var_miss_bool(e, c, default_node, node_id, scope, mut ctx, depth)?,
+            }
+        },
+        .Var1 { seg_idx, default_node, reduce_slot, node_id } => {
+            match resolve_var1(c, seg_idx, reduce_slot, scope) {
+                .HitView { v } => is_truthy_with(v, ctx.config.truthiness),
+                .HitOwned { v } => owned_is_truthy(v, ctx.config.truthiness),
+                .HitReduceObj => true,
+                .Miss => eval_var_miss_bool(e, c, default_node, node_id, scope, mut ctx, depth)?,
+            }
+        },
+        .Var2 { seg0, seg1, default_node, reduce_slot, node_id } => {
+            match resolve_var2(c, seg0, seg1, reduce_slot, scope) {
+                .HitView { v } => is_truthy_with(v, ctx.config.truthiness),
+                .HitOwned { v } => owned_is_truthy(v, ctx.config.truthiness),
+                .HitReduceObj => true,
+                .Miss => eval_var_miss_bool(e, c, default_node, node_id, scope, mut ctx, depth)?,
+            }
+        },
+        .UnaryBool { is_not, arg } => {
+            let tv: bool = eval_bool(e, c, arg, scope, mut ctx, depth + 1u64)?
+            if is_not { !tv } else { tv }
+        },
+        .BoolChain { is_or, arg_start, arg_len } => {
+            if arg_len == 0u64 {
+                return false
+            }
+            for i in 0u64..arg_len {
+                let tv: bool = eval_bool(e, c, c.children[arg_start + i], scope, mut ctx, depth + 1u64)?
+                if tv == is_or {
+                    return is_or
+                }
+            }
+            !is_or
+        },
+        .IfOp { arg_start, arg_len } => {
+            let i: u64 = 0u64
+            while i < arg_len {
+                if i + 1u64 == arg_len {
+                    return eval_bool(e, c, c.children[arg_start + i], scope, mut ctx, depth + 1u64)?
+                }
+                if eval_bool(e, c, c.children[arg_start + i], scope, mut ctx, depth + 1u64)? {
+                    return eval_bool(e, c, c.children[arg_start + i + 1u64], scope, mut ctx, depth + 1u64)?
+                }
+                i = i + 2u64
+            }
+            false
+        },
+        .Cmp2 { op, lhs, rhs } => eval_cmp2(e, c, op, lhs, rhs, scope, mut ctx, depth)?,
+        .Between3 { op, a, b, c_id } => eval_between3(e, c, op, a, b, c_id, scope, mut ctx, depth)?,
+        .In2 { needle, haystack } => eval_in2(e, c, needle, haystack, scope, mut ctx, depth)?,
+        .IterOp { op, src, body, plan, .. } if op is .All | .None | .Some => {
+            eval_quantifier_fast(e, c, op, src, body, plan, scope, mut ctx, depth)?
+        },
+        _ => {
+            let ov: OwnedVal = eval_owned_entered(e, c, id, scope, mut ctx, depth)?
+            owned_is_truthy(ov, ctx.config.truthiness)
+        },
+    }
+}
+
+priv fn eval_var_miss_bool(
+    e: Engine,
+    c: CompiledLogic,
+    default_node: Option<u64>,
+    node_id: u64,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> bool fails { LogicError } {
+    match default_node {
+        .Some(def_id) => eval_bool(e, c, def_id, scope, mut ctx, depth + 1u64)?,
+        .None => match ctx.config.missing_var {
+            .ReturnNull => false,
+            .Error => fail LogicError.VariableNotFound { path: var_raw_path(c, node_id) },
+        },
+    }
+}
+
+// --- General Owned Evaluator (`eval_owned`) ---
+
+priv fn eval_owned(
+    e: Engine,
+    c: CompiledLogic,
+    id: u64,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    fast_enter(mut ctx, depth)?
+    if id >= c.fast_nodes.len() {
+        return .Null
+    }
+    eval_owned_entered(e, c, id, scope, mut ctx, depth)?
+}
+
+priv fn eval_owned_entered(
+    e: Engine,
+    c: CompiledLogic,
+    id: u64,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    match c.fast_nodes[id] {
+        .LitNull => .Null,
+        .LitBool { v } => .Bool { v },
+        .LitInt { v } => .Int { v },
+        .LitFloat { v } => .Float { v },
+        .LitStr { node_id, .. } => .Str { v: lit_str_view(c, node_id).to_owned() },
+        .LitOther { node_id } => json_view_to_owned(lit_val_view(c, node_id)),
+        .VarSelf { default_node, node_id } => {
+            let hit: VarLookup = resolve_var_self(scope)
+            lookup_to_owned(e, c, hit, default_node, node_id, scope, mut ctx, depth)?
+        },
+        .Var1 { seg_idx, default_node, reduce_slot, node_id } => {
+            let hit: VarLookup = resolve_var1(c, seg_idx, reduce_slot, scope)
+            lookup_to_owned(e, c, hit, default_node, node_id, scope, mut ctx, depth)?
+        },
+        .Var2 { seg0, seg1, default_node, reduce_slot, node_id } => {
+            let hit: VarLookup = resolve_var2(c, seg0, seg1, reduce_slot, scope)
+            lookup_to_owned(e, c, hit, default_node, node_id, scope, mut ctx, depth)?
+        },
+        .VarGen { node_id } => eval_vargen_owned(e, c, node_id, scope, mut ctx, depth)?,
+        .Cmp2 { op, lhs, rhs } => .Bool { v: eval_cmp2(e, c, op, lhs, rhs, scope, mut ctx, depth)? },
+        .Between3 { op, a, b, c_id } => .Bool { v: eval_between3(e, c, op, a, b, c_id, scope, mut ctx, depth)? },
+        .Arith2 { op, lhs, rhs } => {
+            if op is .Min | .Max {
+                eval_extremum2_owned(e, c, op is .Max, lhs, rhs, scope, mut ctx, depth)?
+            } else {
+                eval_arith2_owned(e, c, op, lhs, rhs, scope, mut ctx, depth)?
+            }
+        },
+        .UnaryBool { is_not, arg } => {
+            let tv: bool = eval_bool(e, c, arg, scope, mut ctx, depth + 1u64)?
+            .Bool { v: if is_not { !tv } else { tv } }
+        },
+        .BoolChain { is_or, arg_start, arg_len } => {
+            if arg_len == 0u64 {
+                return .Null
+            }
+            let last: u64 = arg_len - 1u64
+            for i in 0u64..last {
+                let v: OwnedVal = eval_owned(e, c, c.children[arg_start + i], scope, mut ctx, depth + 1u64)?
+                if owned_is_truthy(v, ctx.config.truthiness) == is_or {
+                    return v
+                }
+            }
+            eval_owned(e, c, c.children[arg_start + last], scope, mut ctx, depth + 1u64)?
+        },
+        .IfOp { arg_start, arg_len } => {
+            let i: u64 = 0u64
+            while i < arg_len {
+                if i + 1u64 == arg_len {
+                    return eval_owned(e, c, c.children[arg_start + i], scope, mut ctx, depth + 1u64)?
+                }
+                if eval_bool(e, c, c.children[arg_start + i], scope, mut ctx, depth + 1u64)? {
+                    return eval_owned(e, c, c.children[arg_start + i + 1u64], scope, mut ctx, depth + 1u64)?
+                }
+                i = i + 2u64
+            }
+            .Null
+        },
+        .In2 { needle, haystack } => .Bool { v: eval_in2(e, c, needle, haystack, scope, mut ctx, depth)? },
+        .IterOp { op, src, body, init, has_init, plan } => match op {
+            .Map => eval_map_fast(e, c, src, body, plan, scope, mut ctx, depth)?,
+            .Filter => eval_filter_fast(e, c, src, body, plan, scope, mut ctx, depth)?,
+            .Reduce => eval_reduce_fast(e, c, src, body, init, has_init, plan, scope, mut ctx, depth)?,
+            .All | .None | .Some => .Bool { v: eval_quantifier_fast(e, c, op, src, body, plan, scope, mut ctx, depth)? },
+            _ => .Null,
+        },
+        .CatOp { arg_start, arg_len } => eval_cat_fast(e, c, arg_start, arg_len, scope, mut ctx, depth)?,
+        .SubstrOp { arg_start, arg_len } => eval_substr_fast(e, c, arg_start, arg_len, scope, mut ctx, depth)?,
+        .MissingOp { arg_start, arg_len } => eval_missing_fast(e, c, arg_start, arg_len, scope, mut ctx, depth)?,
+        .MissingSomeOp { min_id, keys_id, hint_start, hint_len } => eval_missing_some_fast(e, c, min_id, keys_id, hint_start, hint_len, scope, mut ctx, depth)?,
+        .Fallback { node_id } => eval_fallback_owned(e, c, node_id, scope, mut ctx, depth)?,
+    }
+}
+
+priv fn eval_vargen_owned(
+    e: Engine,
+    c: CompiledLogic,
+    node_id: u64,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    match c.nodes[node_id] {
+        .VarLit { default_node, scope_level, meta, .. } => {
+            if !(meta is .None) {
+                return resolve_meta_scope(scope, scope_level, meta)
+            }
+            let hit: VarLookup = resolve_var_gen(c, node_id, scope)
+            let target_scope: view Scope = climb_scope(scope, scope_level)
+            match hit {
+                .HitView { v } => json_view_to_owned(v),
+                .HitOwned { v } => clone_owned_val(v),
+                .HitReduceObj => scope_to_owned_val(target_scope),
+                .Miss => match default_node {
+                    .Some(def_id) => eval_owned(e, c, def_id, scope, mut ctx, depth + 1u64)?,
+                    .None => match ctx.config.missing_var {
+                        .ReturnNull => .Null,
+                        .Error => fail LogicError.VariableNotFound { path: var_raw_path(c, node_id) },
+                    },
+                },
+            }
+        },
+        _ => .Null,
+    }
+}
+
+// --- Fast Binary & Chained Comparisons (`==`, `===`, `!=`, `!==`, `<`, `<=`, `>`, `>=`) ---
+
+priv fn owned_strict_eq(a: OwnedVal, b: OwnedVal, max_depth: u64) -> bool fails { LogicError } {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { v: x }, .Bool { v: y }) => x == y,
+        (.Str { v: x }, .Str { v: y }) => x == y,
+        (.Int { v: x }, .Int { v: y }) => x == y,
+        (.Int { v: x }, .Float { v: fy }) => num_equal(.Int { v: x }, .Float { v: fy }),
+        (.Float { v: fx }, .Int { v: y }) => num_equal(.Float { v: fx }, .Int { v: y }),
+        (.Float { v: fx }, .Float { v: fy }) => fx == fy,
+        (.List { items: xs }, .List { items: ys }) => {
+            if xs.len() != ys.len() { return false }
+            for i in 0u64..xs.len() {
+                if !strict_eq(xs.get(i), ys.get(i), max_depth)? { return false }
+            }
+            true
+        },
+        (.Obj { v: av }, .Obj { v: bv }) => strict_eq(av.get(0u64), bv.get(0u64), max_depth)?,
+        _ => false,
+    }
+}
+
+priv fn owned_loose_eq(a: OwnedVal, b: OwnedVal, config: EvalConfig, max_depth: u64) -> bool fails { LogicError } {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { v: x }, .Bool { v: y }) => x == y,
+        (.Str { v: x }, .Str { v: y }) => x == y,
+        (.Int { v: x }, .Int { v: y }) => x == y,
+        (.Int { v: x }, .Float { v: fy }) => num_equal(.Int { v: x }, .Float { v: fy }),
+        (.Float { v: fx }, .Int { v: y }) => num_equal(.Float { v: fx }, .Int { v: y }),
+        (.Float { v: fx }, .Float { v: fy }) => fx == fy,
+        _ => {
+            let ja: std.json.Value = owned_to_json_cloned(a)
+            let jb: std.json.Value = owned_to_json_cloned(b)
+            loose_eq(ja, jb, config, max_depth)?
+        },
+    }
+}
+
+priv fn owned_compare_ordered(a: OwnedVal, b: OwnedVal, op: OpKind, config: EvalConfig) -> bool fails { LogicError } {
+    match (a, b) {
+        (.Int { v: x }, .Int { v: y }) => return eval_ord_i64(x, y, op),
+        (.Int { v: x }, .Float { v: fy }) => return eval_ord_f64_pub(x.to_f64(), fy, op),
+        (.Float { v: fx }, .Int { v: y }) => return eval_ord_f64_pub(fx, y.to_f64(), op),
+        (.Float { v: fx }, .Float { v: fy }) => return eval_ord_f64_pub(fx, fy, op),
+        (.Str { v: x }, .Str { v: y }) => {
+            let ord: i8 = str_cmp(x, y)
+            return match op {
+                .Lt => ord < 0i8,
+                .Le => ord <= 0i8,
+                .Gt => ord > 0i8,
+                .Ge => ord >= 0i8,
+                _ => false,
+            }
+        },
+        _ => (),
+    }
+    if (a is .List { .. } | .Obj { .. }) || (b is .List { .. } | .Obj { .. }) {
+        let a_coll: bool = match a {
+            .List { .. } => true,
+            .Obj { v } => v.get(0u64).is_array() || v.get(0u64).is_object(),
+            _ => false,
+        }
+        let b_coll: bool = match b {
+            .List { .. } => true,
+            .Obj { v } => v.get(0u64).is_array() || v.get(0u64).is_object(),
+            _ => false,
+        }
+        if a_coll || b_coll {
+            if config.ordered_comparison_errors {
+                fail LogicError.NaN { op: op.name() }
+            }
+            return false
+        }
+    }
+    let na: NumVal = owned_to_num_coerce(a)
+    let nb: NumVal = owned_to_num_coerce(b)
+    if !(na is .NotNum) && !(nb is .NotNum) {
+        return eval_ord_num(na, nb, op)
+    }
+    let a_num: bool = a is .Int { .. } | .Float { .. }
+    let b_num: bool = b is .Int { .. } | .Float { .. }
+    if config.ordered_comparison_errors && ((a_num && (b is .Str { .. })) || ((a is .Str { .. }) && b_num)) {
+        fail LogicError.NaN { op: op.name() }
+    }
+    false
+}
+
+priv fn eval_cmp2(
+    e: Engine,
+    c: CompiledLogic,
+    op: OpKind,
+    lhs: u64,
+    rhs: u64,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> bool fails { LogicError } {
+    let miss_null: bool = ctx.config.missing_var is .ReturnNull
+    // Ultra-fast zero-copy path for `===` / `!==` comparing var/lit against string or scalar literal!
+    if op is .StrictEq | .StrictNe {
+        let negate: bool = op is .StrictNe
+        if rhs < c.fast_nodes.len() {
+            match c.fast_nodes[rhs] {
+                .LitStr { node_id, .. } => {
+                    match try_borrow_node(c, lhs, scope, miss_null) {
+                        .Some(hit) => {
+                            fast_enter(mut ctx, depth + 1u64)?
+                            fast_enter(mut ctx, depth + 1u64)?
+                            let eq: bool = match hit {
+                                .HitView { v } => match v {
+                                    .Str { value } => value == lit_str_view(c, node_id),
+                                    _ => false,
+                                },
+                                .HitOwned { v } => match v {
+                                    .Str { v: sv } => sv == lit_str_view(c, node_id),
+                                    _ => false,
+                                },
+                                _ => false,
+                            }
+                            return if negate { !eq } else { eq }
+                        },
+                        .None => (),
+                    }
+                },
+                .LitInt { v: rint } => {
+                    match try_borrow_node(c, lhs, scope, miss_null) {
+                        .Some(hit) => {
+                            fast_enter(mut ctx, depth + 1u64)?
+                            fast_enter(mut ctx, depth + 1u64)?
+                            let eq: bool = match hit {
+                                .HitView { v } => match v {
+                                    .Number { value } => num_equal(parse_json_num(value.text), .Int { v: rint }),
+                                    _ => false,
+                                },
+                                .HitOwned { v } => match v {
+                                    .Int { v: iv } => iv == rint,
+                                    .Float { v: fv } => num_equal(.Float { v: fv }, .Int { v: rint }),
+                                    _ => false,
+                                },
+                                _ => false,
+                            }
+                            return if negate { !eq } else { eq }
+                        },
+                        .None => (),
+                    }
+                },
+                _ => (),
+            }
+        }
+        let a: OwnedVal = eval_owned(e, c, lhs, scope, mut ctx, depth + 1u64)?
+        let b: OwnedVal = eval_owned(e, c, rhs, scope, mut ctx, depth + 1u64)?
+        let eq: bool = owned_strict_eq(a, b, ctx.limits.max_depth)?
+        return if negate { !eq } else { eq }
+    }
+    if op is .Eq | .Ne {
+        let negate: bool = op is .Ne
+        let a: OwnedVal = eval_owned(e, c, lhs, scope, mut ctx, depth + 1u64)?
+        let b: OwnedVal = eval_owned(e, c, rhs, scope, mut ctx, depth + 1u64)?
+        let eq: bool = owned_loose_eq(a, b, ctx.config, ctx.limits.max_depth)?
+        return if negate { !eq } else { eq }
+    }
+    // Ordered comparison (`<`, `<=`, `>`, `>=`): zero-copy numeric fast path when RHS is a numeric literal!
+    if rhs < c.fast_nodes.len() {
+        match c.fast_nodes[rhs] {
+            .LitInt { v: rint } => {
+                match try_borrow_node(c, lhs, scope, miss_null) {
+                    .Some(hit) => {
+                        fast_enter(mut ctx, depth + 1u64)?
+                        fast_enter(mut ctx, depth + 1u64)?
+                        match hit {
+                            .HitView { v } => match v {
+                                .Number { value } => return eval_ord_num(parse_json_num(value.text), .Int { v: rint }, op),
+                                .Null => return eval_ord_i64(0i64, rint, op),
+                                .Bool { value: bv } => return eval_ord_i64(if bv { 1i64 } else { 0i64 }, rint, op),
+                                _ => return owned_compare_ordered(json_view_to_owned(v), .Int { v: rint }, op, ctx.config)?,
+                            },
+                            .HitOwned { v } => match v {
+                                .Int { v: iv } => return eval_ord_i64(iv, rint, op),
+                                .Float { v: fv } => return eval_ord_f64_pub(fv, rint.to_f64(), op),
+                                _ => return owned_compare_ordered(clone_owned_val(v), .Int { v: rint }, op, ctx.config)?,
+                            },
+                            .Miss => return eval_ord_i64(0i64, rint, op),
+                            .HitReduceObj => {
+                                if ctx.config.ordered_comparison_errors {
+                                    fail LogicError.NaN { op: op.name() }
+                                }
+                                return false
+                            },
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .LitFloat { v: rflt } => {
+                match try_borrow_node(c, lhs, scope, miss_null) {
+                    .Some(hit) => {
+                        fast_enter(mut ctx, depth + 1u64)?
+                        fast_enter(mut ctx, depth + 1u64)?
+                        match hit {
+                            .HitView { v } => match v {
+                                .Number { value } => return eval_ord_num(parse_json_num(value.text), .Float { v: rflt }, op),
+                                .Null => return eval_ord_f64_pub(0.0f64, rflt, op),
+                                .Bool { value: bv } => return eval_ord_f64_pub(if bv { 1.0f64 } else { 0.0f64 }, rflt, op),
+                                _ => return owned_compare_ordered(json_view_to_owned(v), .Float { v: rflt }, op, ctx.config)?,
+                            },
+                            .HitOwned { v } => match v {
+                                .Int { v: iv } => return eval_ord_f64_pub(iv.to_f64(), rflt, op),
+                                .Float { v: fv } => return eval_ord_f64_pub(fv, rflt, op),
+                                _ => return owned_compare_ordered(clone_owned_val(v), .Float { v: rflt }, op, ctx.config)?,
+                            },
+                            .Miss => return eval_ord_f64_pub(0.0f64, rflt, op),
+                            .HitReduceObj => {
+                                if ctx.config.ordered_comparison_errors {
+                                    fail LogicError.NaN { op: op.name() }
+                                }
+                                return false
+                            },
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            _ => (),
+        }
+    }
+    let a: OwnedVal = eval_owned(e, c, lhs, scope, mut ctx, depth + 1u64)?
+    let b: OwnedVal = eval_owned(e, c, rhs, scope, mut ctx, depth + 1u64)?
+    owned_compare_ordered(a, b, op, ctx.config)?
+}
+
+priv fn eval_between3(
+    e: Engine,
+    c: CompiledLogic,
+    op: OpKind,
+    a_id: u64,
+    b_id: u64,
+    c_id: u64,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> bool fails { LogicError } {
+    // Fast path for `LitInt op Var op LitInt` (e.g. `18 <= user.age <= 65`, `500 < score < 900`)!
+    let miss_null: bool = ctx.config.missing_var is .ReturnNull
+    if a_id < c.fast_nodes.len() && c_id < c.fast_nodes.len() {
+        match (c.fast_nodes[a_id], c.fast_nodes[c_id]) {
+            (.LitInt { v: lo }, .LitInt { v: hi }) => {
+                fast_enter(mut ctx, depth + 1u64)?
+                match try_borrow_node(c, b_id, scope, miss_null) {
+                    .Some(.HitView { v: mid_v }) => {
+                        fast_enter(mut ctx, depth + 1u64)?
+                        match mid_v {
+                            .Number { value } => {
+                                let mn: NumVal = parse_json_num(value.text)
+                                if !eval_ord_num(.Int { v: lo }, mn, op) {
+                                    return false
+                                }
+                                fast_enter(mut ctx, depth + 1u64)?
+                                return eval_ord_num(mn, .Int { v: hi }, op)
+                            },
+                            _ => {
+                                let mv: OwnedVal = json_view_to_owned(mid_v)
+                                if !owned_compare_ordered(.Int { v: lo }, mv, op, ctx.config)? {
+                                    return false
+                                }
+                                fast_enter(mut ctx, depth + 1u64)?
+                                return owned_compare_ordered(mv, .Int { v: hi }, op, ctx.config)?
+                            },
+                        }
+                    },
+                    .Some(.Miss) => {
+                        fast_enter(mut ctx, depth + 1u64)?
+                        if !eval_ord_i64(lo, 0i64, op) {
+                            return false
+                        }
+                        fast_enter(mut ctx, depth + 1u64)?
+                        return eval_ord_i64(0i64, hi, op)
+                    },
+                    .Some(.HitOwned { v: mid_ov }) => {
+                        fast_enter(mut ctx, depth + 1u64)?
+                        if !owned_compare_ordered(.Int { v: lo }, mid_ov, op, ctx.config)? {
+                            return false
+                        }
+                        fast_enter(mut ctx, depth + 1u64)?
+                        return owned_compare_ordered(mid_ov, .Int { v: hi }, op, ctx.config)?
+                    },
+                    .Some(.HitReduceObj) => {
+                        fast_enter(mut ctx, depth + 1u64)?
+                        if ctx.config.ordered_comparison_errors {
+                            fail LogicError.NaN { op: op.name() }
+                        }
+                        return false
+                    },
+                    .None => {
+                        let bv: OwnedVal = eval_owned(e, c, b_id, scope, mut ctx, depth + 1u64)?
+                        if !owned_compare_ordered(.Int { v: lo }, bv, op, ctx.config)? {
+                            return false
+                        }
+                        fast_enter(mut ctx, depth + 1u64)?
+                        return owned_compare_ordered(bv, .Int { v: hi }, op, ctx.config)?
+                    },
+                }
+            },
+            _ => (),
+        }
+    }
+    let a: OwnedVal = eval_owned(e, c, a_id, scope, mut ctx, depth + 1u64)?
+    let b: OwnedVal = eval_owned(e, c, b_id, scope, mut ctx, depth + 1u64)?
+    if !owned_compare_ordered(a, b, op, ctx.config)? {
+        return false
+    }
+    let cv: OwnedVal = eval_owned(e, c, c_id, scope, mut ctx, depth + 1u64)?
+    owned_compare_ordered(b, cv, op, ctx.config)?
+}
+
+// --- Fast Binary Arithmetic & Extremum ---
+
+@cold
+priv fn arith2_nan_slow(op: OpKind, a: NumVal, b: NumVal, config: EvalConfig) -> OwnedVal fails { LogicError } {
+    match op {
+        .Add => match config.nan_handling {
+            .ThrowError => fail LogicError.NaN { op: "+" },
+            .ReturnNull => .Null,
+            .IgnoreValue | .CoerceToZero => {
+                let fa: NumVal = if a is .NotNum { .Int { v: 0i64 } } else { a }
+                let fb: NumVal = if b is .NotNum { .Int { v: 0i64 } } else { b }
+                match (fa, fb) {
+                    (.Int { v: x }, .Int { v: y }) => num_to_owned(fast_add_i64(x, y)),
+                    (.Int { v: x }, .Float { v: fy }) => .Float { v: x.to_f64() + fy },
+                    (.Float { v: fx }, .Int { v: y }) => .Float { v: fx + y.to_f64() },
+                    (.Float { v: fx }, .Float { v: fy }) => .Float { v: fx + fy },
+                    _ => .Int { v: 0i64 },
+                }
+            },
+        },
+        .Sub => match config.nan_handling {
+            .ThrowError => fail LogicError.NaN { op: "-" },
+            .ReturnNull => .Null,
+            .IgnoreValue | .CoerceToZero => {
+                let fa: NumVal = if a is .NotNum { .Int { v: 0i64 } } else { a }
+                let fb: NumVal = if b is .NotNum { .Int { v: 0i64 } } else { b }
+                match (fa, fb) {
+                    (.Int { v: x }, .Int { v: y }) => num_to_owned(fast_sub_i64(x, y)),
+                    (.Int { v: x }, .Float { v: fy }) => .Float { v: x.to_f64() - fy },
+                    (.Float { v: fx }, .Int { v: y }) => .Float { v: fx - y.to_f64() },
+                    (.Float { v: fx }, .Float { v: fy }) => .Float { v: fx - fy },
+                    _ => .Int { v: 0i64 },
+                }
+            },
+        },
+        .Mul => match config.nan_handling {
+            .ThrowError => fail LogicError.NaN { op: "*" },
+            .ReturnNull => .Null,
+            .CoerceToZero => .Int { v: 0i64 },
+            .IgnoreValue => {
+                let fa: NumVal = if a is .NotNum { .Int { v: 1i64 } } else { a }
+                let fb: NumVal = if b is .NotNum { .Int { v: 1i64 } } else { b }
+                match (fa, fb) {
+                    (.Int { v: x }, .Int { v: y }) => num_to_owned(fast_mul_i64(x, y)),
+                    (.Int { v: x }, .Float { v: fy }) => .Float { v: x.to_f64() * fy },
+                    (.Float { v: fx }, .Int { v: y }) => .Float { v: fx * y.to_f64() },
+                    (.Float { v: fx }, .Float { v: fy }) => .Float { v: fx * fy },
+                    _ => .Int { v: 1i64 },
+                }
+            },
+        },
+        .Div | .Mod => match config.nan_handling {
+            .ReturnNull => .Null,
+            _ => fail LogicError.NaN { op: op.name() },
+        },
+        _ => fail LogicError.NaN { op: op.name() },
+    }
+}
+
+@inline
+priv fn num_to_owned(nv: NumVal) -> OwnedVal {
+    match nv {
+        .Int { v } => .Int { v },
+        .Float { v } => .Float { v },
+        .NotNum => .Null,
+    }
+}
+
+@inline
+priv fn div_mod_nums(a: NumVal, b: NumVal, is_mod: bool, config: EvalConfig) -> OwnedVal fails { LogicError } {
+    let op_name: str = if is_mod { "%" } else { "/" }
+    match (a, b) {
+        (.Int { v: x }, .Int { v: y }) => {
+            if y == 0i64 {
+                return match config.div_by_zero {
+                    .ThrowError => fail LogicError.DivisionByZero { op: op_name },
+                    .ReturnNull => .Null,
+                    .ReturnSaturated => {
+                        if is_mod { fail LogicError.DivisionByZero { op: op_name } }
+                        let sat: f64 = if x > 0i64 { std.f64.MAX } else if x < 0i64 { std.f64.MIN } else { 0.0f64 }
+                        .Float { v: sat }
+                    },
+                }
+            }
+            if is_mod {
+                if x == std.i64.MIN && y == -1i64 {
+                    return .Int { v: 0i64 }
+                }
+                return .Int { v: x % y }
+            }
+            if !(x == std.i64.MIN && y == -1i64) && (x % y) == 0i64 {
+                return .Int { v: x / y }
+            }
+            .Float { v: x.to_f64() / y.to_f64() }
+        },
+        (.NotNum, _) | (_, .NotNum) => arith2_nan_slow(if is_mod { .Mod } else { .Div }, a, b, config)?,
+        _ => {
+            let af: f64 = match a { .Int { v } => v.to_f64(), .Float { v } => v, .NotNum => 0.0f64 }
+            let bf: f64 = match b { .Int { v } => v.to_f64(), .Float { v } => v, .NotNum => 0.0f64 }
+            if bf == 0.0f64 {
+                return match config.div_by_zero {
+                    .ThrowError => fail LogicError.DivisionByZero { op: op_name },
+                    .ReturnNull => .Null,
+                    .ReturnSaturated => {
+                        if is_mod { fail LogicError.DivisionByZero { op: op_name } }
+                        let sat: f64 = if af > 0.0f64 { std.f64.MAX } else if af < 0.0f64 { std.f64.MIN } else { 0.0f64 }
+                        .Float { v: sat }
+                    },
+                }
+            }
+            if is_mod {
+                let q: f64 = std.f64.trunc(af / bf)
+                .Float { v: af - q * bf }
+            } else {
+                .Float { v: af / bf }
+            }
+        },
+    }
+}
+
+priv fn eval_arith2_num(
+    e: Engine,
+    c: CompiledLogic,
+    op: OpKind,
+    lhs: u64,
+    rhs: u64,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+    null_as_zero: bool,
+) -> NumVal fails { LogicError } {
+    let a: NumVal = eval_num_coerce(e, c, lhs, scope, mut ctx, depth + 1u64)?
+    if (a is .NotNum) && !(op is .Div | .Mod) {
+        if ctx.config.nan_handling is .ThrowError {
+            fail LogicError.NaN { op: op.name() }
+        }
+        if ctx.config.nan_handling is .ReturnNull {
+            return if null_as_zero { .Int { v: 0i64 } } else { .NotNum }
+        }
+    }
+    let b: NumVal = eval_num_coerce(e, c, rhs, scope, mut ctx, depth + 1u64)?
+    match op {
+        .Add => match (a, b) {
+            (.Int { v: x }, .Int { v: y }) => fast_add_i64(x, y),
+            (.Int { v: x }, .Float { v: fy }) => .Float { v: x.to_f64() + fy },
+            (.Float { v: fx }, .Int { v: y }) => .Float { v: fx + y.to_f64() },
+            (.Float { v: fx }, .Float { v: fy }) => .Float { v: fx + fy },
+            _ => {
+                let ov: OwnedVal = arith2_nan_slow(.Add, a, b, ctx.config)?
+                if null_as_zero { owned_to_num_coerce(ov) } else { owned_to_num_strict(ov) }
+            },
+        },
+        .Sub => match (a, b) {
+            (.Int { v: x }, .Int { v: y }) => fast_sub_i64(x, y),
+            (.Int { v: x }, .Float { v: fy }) => .Float { v: x.to_f64() - fy },
+            (.Float { v: fx }, .Int { v: y }) => .Float { v: fx - y.to_f64() },
+            (.Float { v: fx }, .Float { v: fy }) => .Float { v: fx - fy },
+            _ => {
+                let ov: OwnedVal = arith2_nan_slow(.Sub, a, b, ctx.config)?
+                if null_as_zero { owned_to_num_coerce(ov) } else { owned_to_num_strict(ov) }
+            },
+        },
+        .Mul => match (a, b) {
+            (.Int { v: x }, .Int { v: y }) => fast_mul_i64(x, y),
+            (.Int { v: x }, .Float { v: fy }) => .Float { v: x.to_f64() * fy },
+            (.Float { v: fx }, .Int { v: y }) => .Float { v: fx * y.to_f64() },
+            (.Float { v: fx }, .Float { v: fy }) => .Float { v: fx * fy },
+            _ => {
+                let ov: OwnedVal = arith2_nan_slow(.Mul, a, b, ctx.config)?
+                if null_as_zero { owned_to_num_coerce(ov) } else { owned_to_num_strict(ov) }
+            },
+        },
+        .Div => match (a, b) {
+            (.Int { v: x }, .Int { v: y }) if y != 0i64 => {
+                if !(x == std.i64.MIN && y == -1i64) && (x % y) == 0i64 {
+                    .Int { v: x / y }
+                } else {
+                    .Float { v: x.to_f64() / y.to_f64() }
+                }
+            },
+            _ => {
+                let ov: OwnedVal = div_mod_nums(a, b, false, ctx.config)?
+                if null_as_zero { owned_to_num_coerce(ov) } else { owned_to_num_strict(ov) }
+            },
+        },
+        .Mod => match (a, b) {
+            (.Int { v: x }, .Int { v: y }) if y != 0i64 => {
+                if x == std.i64.MIN && y == -1i64 {
+                    .Int { v: 0i64 }
+                } else {
+                    .Int { v: x % y }
+                }
+            },
+            _ => {
+                let ov: OwnedVal = div_mod_nums(a, b, true, ctx.config)?
+                if null_as_zero { owned_to_num_coerce(ov) } else { owned_to_num_strict(ov) }
+            },
+        },
+        _ => .NotNum,
+    }
+}
+
+priv fn eval_extremum2_num(
+    e: Engine,
+    c: CompiledLogic,
+    is_max: bool,
+    lhs: u64,
+    rhs: u64,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> NumVal fails { LogicError } {
+    let op_name: str = if is_max { "max" } else { "min" }
+    let a: NumVal = eval_num_strict(e, c, lhs, scope, mut ctx, depth + 1u64)?
+    if a is .NotNum {
+        fail LogicError.InvalidArguments { op: op_name, message: "expected numeric arguments" }
+    }
+    let b: NumVal = eval_num_strict(e, c, rhs, scope, mut ctx, depth + 1u64)?
+    if b is .NotNum {
+        fail LogicError.InvalidArguments { op: op_name, message: "expected numeric arguments" }
+    }
+    match (a, b) {
+        (.Int { v: x }, .Int { v: y }) => {
+            if is_max {
+                .Int { v: if y > x { y } else { x } }
+            } else {
+                .Int { v: if y < x { y } else { x } }
+            }
+        },
+        _ => {
+            let cmp_op: OpKind = if is_max { .Gt } else { .Lt }
+            if eval_ord_num(b, a, cmp_op) { b } else { a }
+        },
+    }
+}
+
+priv fn eval_arith2_owned(
+    e: Engine,
+    c: CompiledLogic,
+    op: OpKind,
+    lhs: u64,
+    rhs: u64,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    let a: NumVal = eval_num_coerce(e, c, lhs, scope, mut ctx, depth + 1u64)?
+    if (a is .NotNum) && !(op is .Div | .Mod) {
+        if ctx.config.nan_handling is .ThrowError {
+            fail LogicError.NaN { op: op.name() }
+        }
+        if ctx.config.nan_handling is .ReturnNull {
+            return .Null
+        }
+    }
+    let b: NumVal = eval_num_coerce(e, c, rhs, scope, mut ctx, depth + 1u64)?
+    match op {
+        .Add => match (a, b) {
+            (.Int { v: x }, .Int { v: y }) => num_to_owned(fast_add_i64(x, y)),
+            (.Int { v: x }, .Float { v: fy }) => .Float { v: x.to_f64() + fy },
+            (.Float { v: fx }, .Int { v: y }) => .Float { v: fx + y.to_f64() },
+            (.Float { v: fx }, .Float { v: fy }) => .Float { v: fx + fy },
+            _ => arith2_nan_slow(.Add, a, b, ctx.config)?,
+        },
+        .Sub => match (a, b) {
+            (.Int { v: x }, .Int { v: y }) => num_to_owned(fast_sub_i64(x, y)),
+            (.Int { v: x }, .Float { v: fy }) => .Float { v: x.to_f64() - fy },
+            (.Float { v: fx }, .Int { v: y }) => .Float { v: fx - y.to_f64() },
+            (.Float { v: fx }, .Float { v: fy }) => .Float { v: fx - fy },
+            _ => arith2_nan_slow(.Sub, a, b, ctx.config)?,
+        },
+        .Mul => match (a, b) {
+            (.Int { v: x }, .Int { v: y }) => num_to_owned(fast_mul_i64(x, y)),
+            (.Int { v: x }, .Float { v: fy }) => .Float { v: x.to_f64() * fy },
+            (.Float { v: fx }, .Int { v: y }) => .Float { v: fx * y.to_f64() },
+            (.Float { v: fx }, .Float { v: fy }) => .Float { v: fx * fy },
+            _ => arith2_nan_slow(.Mul, a, b, ctx.config)?,
+        },
+        .Div => div_mod_nums(a, b, false, ctx.config)?,
+        .Mod => div_mod_nums(a, b, true, ctx.config)?,
+        _ => .Null,
+    }
+}
+
+priv fn eval_extremum2_owned(
+    e: Engine,
+    c: CompiledLogic,
+    is_max: bool,
+    lhs: u64,
+    rhs: u64,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    num_to_owned(eval_extremum2_num(e, c, is_max, lhs, rhs, scope, mut ctx, depth)?)
+}
+
+// --- Zero-Copy Iterators (`map`, `filter`, `reduce`, `all`, `none`, `some`) ---
+
+priv fn eval_map_fast(
+    e: Engine,
+    c: CompiledLogic,
+    src_id: u64,
+    body_id: u64,
+    plan: IterBodyPlan,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    let miss_null: bool = ctx.config.missing_var is .ReturnNull
+    // Fast path 1: borrow `src` directly (e.g. `map(var("scores"), ...)` / `map(var("items"), ...)`)
+    match try_borrow_node(c, src_id, scope, miss_null) {
+        .Some(.HitView { v: src_val }) => {
+            fast_enter(mut ctx, depth + 1u64)?
+            return eval_map_on_json_view(e, c, src_val, body_id, plan, scope, mut ctx, depth)?
+        },
+        .Some(.Miss) => {
+            fast_enter(mut ctx, depth + 1u64)?
+            return .List { items: std.buf.new<std.json.Value>() }
+        },
+        .Some(.HitOwned { v: ov }) => {
+            fast_enter(mut ctx, depth + 1u64)?
+            return eval_map_on_owned(e, c, ov, body_id, plan, scope, mut ctx, depth)?
+        },
+        .Some(.HitReduceObj) => {
+            fast_enter(mut ctx, depth + 1u64)?
+            let ro: std.json.Value = scope_to_json_owned(scope)
+            return eval_map_on_json_view(e, c, ro, body_id, plan, scope, mut ctx, depth)?
+        },
+        .None => (),
+    }
+    // Fast path 2: fused `map(filter(borrowable_list, pred), body)` — zero object cloning!
+    if src_id < c.fast_nodes.len() {
+        match c.fast_nodes[src_id] {
+            .IterOp { op: .Filter, src: inner_src, body: pred_id, plan: pred_plan, .. } => {
+                fast_enter(mut ctx, depth + 1u64)?
+                match try_borrow_node(c, inner_src, scope, miss_null) {
+                    .Some(.HitView { v: inner_val }) => {
+                        fast_enter(mut ctx, depth + 2u64)?
+                        match inner_val {
+                            .List { items } => {
+                                return eval_fused_filter_map_items(
+                                    e,
+                                    c,
+                                    items,
+                                    pred_id,
+                                    pred_plan,
+                                    body_id,
+                                    scope,
+                                    mut ctx,
+                                    depth,
+                                )?
+                            },
+                            _ => {
+                                let fv: OwnedVal = eval_filter_on_json_view(e, c, inner_val, pred_id, pred_plan, scope, mut ctx, depth + 1u64)?
+                                return eval_map_on_owned(e, c, fv, body_id, plan, scope, mut ctx, depth)?
+                            },
+                        }
+                    },
+                    .Some(.Miss) => {
+                        fast_enter(mut ctx, depth + 2u64)?
+                        return .List { items: std.buf.new<std.json.Value>() }
+                    },
+                    .Some(.HitOwned { v: ov }) => {
+                        fast_enter(mut ctx, depth + 2u64)?
+                        let fv: OwnedVal = eval_filter_on_owned(e, c, ov, pred_id, pred_plan, scope, mut ctx, depth + 1u64)?
+                        return eval_map_on_owned(e, c, fv, body_id, plan, scope, mut ctx, depth)?
+                    },
+                    .Some(.HitReduceObj) => {
+                        fast_enter(mut ctx, depth + 2u64)?
+                        let ro: std.json.Value = scope_to_json_owned(scope)
+                        let fv: OwnedVal = eval_filter_on_json_view(e, c, ro, pred_id, pred_plan, scope, mut ctx, depth + 1u64)?
+                        return eval_map_on_owned(e, c, fv, body_id, plan, scope, mut ctx, depth)?
+                    },
+                    .None => {
+                        let inner_ov: OwnedVal = eval_owned(e, c, inner_src, scope, mut ctx, depth + 2u64)?
+                        let fv: OwnedVal = eval_filter_on_owned(e, c, inner_ov, pred_id, pred_plan, scope, mut ctx, depth + 1u64)?
+                        return eval_map_on_owned(e, c, fv, body_id, plan, scope, mut ctx, depth)?
+                    },
+                }
+            },
+            _ => (),
+        }
+    }
+    let src_ov: OwnedVal = eval_owned(e, c, src_id, scope, mut ctx, depth + 1u64)?
+    eval_map_on_owned(e, c, src_ov, body_id, plan, scope, mut ctx, depth)?
+}
+
+priv fn eval_map_items(
+    e: Engine,
+    c: CompiledLogic,
+    items: buf<std.json.Value>,
+    body_id: u64,
+    plan: IterBodyPlan,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    let n: u64 = items.len()
+    ctx.charge(n)?
+    ctx.check_output(n)?
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    out.reserve(n)
+    if n == 0u64 {
+        return .List { items: out }
+    }
+    let rem_steps: u64 = if ctx.limits.max_steps >= ctx.steps { ctx.limits.max_steps - ctx.steps } else { 0u64 }
+    let start_fallback: u64 = 0u64
+    match plan {
+        .SelfAffineInt { mul_k, add_k } if depth + 3u64 <= ctx.limits.max_depth && rem_steps / 5u64 >= n => {
+            let fb: u64 = for i in 0u64..n {
+                match items.get(i) {
+                    .Number { value } => match parse_exact_i64(value.text) {
+                        .Some(x) => match try_mul_i64(x, mul_k) {
+                            .Some(p) => match try_add_i64(p, add_k) {
+                                .Some(r) => {
+                                    out.push(std.json.Value.from_i64(r))
+                                    continue
+                                },
+                                .None => (),
+                            },
+                            .None => (),
+                        },
+                        .None => (),
+                    },
+                    _ => (),
+                }
+                break i
+            } else {
+                n
+            }
+            ctx.steps = ctx.steps + fb * 5u64
+            if fb == n {
+                return .List { items: out }
+            }
+            start_fallback = fb
+        },
+        .SelfArithInt { op: aop, k } if depth + 2u64 <= ctx.limits.max_depth && rem_steps / 3u64 >= n => {
+            let fb: u64 = for i in 0u64..n {
+                match items.get(i) {
+                    .Number { value } => match parse_exact_i64(value.text) {
+                        .Some(x) => match try_i64_binop(aop, x, k) {
+                            .Some(r) => {
+                                out.push(std.json.Value.from_i64(r))
+                                continue
+                            },
+                            .None => (),
+                        },
+                        .None => (),
+                    },
+                    _ => (),
+                }
+                break i
+            } else {
+                n
+            }
+            ctx.steps = ctx.steps + fb * 3u64
+            if fb == n {
+                return .List { items: out }
+            }
+            start_fallback = fb
+        },
+        .FieldBinInt { op: aop, seg0, seg1 } if depth + 2u64 <= ctx.limits.max_depth && rem_steps / 3u64 >= n => {
+            let k0: view str = seg_key_view(c.segments[seg0])
+            let k1: view str = seg_key_view(c.segments[seg1])
+            let fb: u64 = for i in 0u64..n {
+                let elem: view std.json.Value = items.get(i)
+                match elem.get_view(k0) {
+                    .Some(.Number { value: n0 }) => match elem.get_view(k1) {
+                        .Some(.Number { value: n1 }) => match (parse_exact_i64(n0.text), parse_exact_i64(n1.text)) {
+                            (.Some(x), .Some(y)) => match try_i64_binop(aop, x, y) {
+                                .Some(r) => {
+                                    out.push(std.json.Value.from_i64(r))
+                                    continue
+                                },
+                                .None => (),
+                            },
+                            _ => (),
+                        },
+                        _ => (),
+                    },
+                    _ => (),
+                }
+                break i
+            } else {
+                n
+            }
+            ctx.steps = ctx.steps + fb * 3u64
+            if fb == n {
+                return .List { items: out }
+            }
+            start_fallback = fb
+        },
+        _ => (),
+    }
+    for i in start_fallback..n {
+        let child: Scope = .Data { val: items.get(i), index: .Some(i), key: .None, parent: scope }
+        let r: OwnedVal = eval_owned(e, c, body_id, child, mut ctx, depth + 1u64)?
+        out.push(owned_to_json(move r))
+    }
+    .List { items: out }
+}
+
+priv fn eval_fused_filter_map_items(
+    e: Engine,
+    c: CompiledLogic,
+    items: buf<std.json.Value>,
+    pred_id: u64,
+    pred_plan: IterBodyPlan,
+    body_id: u64,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    let n: u64 = items.len()
+    ctx.charge(n)?
+    let stack_idx: [u64; 32] = [0u64; 32]
+    let spill: Vec<u64> = Vec.new<u64>()
+    let kn: u64 = 0u64
+    let pred_depth: u64 = depth + 2u64
+    let rem_steps: u64 = if ctx.limits.max_steps >= ctx.steps { ctx.limits.max_steps - ctx.steps } else { 0u64 }
+    let start_fallback: u64 = 0u64
+    match pred_plan {
+        .SelfCmpInt { op: cmp_op, rhs } if pred_depth + 1u64 <= ctx.limits.max_depth && rem_steps / 3u64 >= n => {
+            let fb: u64 = for i in 0u64..n {
+                match items.get(i) {
+                    .Number { value } => match parse_exact_i64(value.text) {
+                        .Some(x) => {
+                            if eval_ord_i64(x, rhs, cmp_op) {
+                                ctx.check_output(kn + 1u64)?
+                                if kn < 32u64 { stack_idx[kn] = i } else { spill.push(i) }
+                                kn = kn + 1u64
+                            }
+                            continue
+                        },
+                        .None => (),
+                    },
+                    _ => (),
+                }
+                break i
+            } else {
+                n
+            }
+            ctx.steps = ctx.steps + fb * 3u64
+            start_fallback = fb
+        },
+        .FieldCmpInt { op: cmp_op, seg0, rhs } if pred_depth + 1u64 <= ctx.limits.max_depth && rem_steps / 3u64 >= n => {
+            let k0: view str = seg_key_view(c.segments[seg0])
+            let fb: u64 = for i in 0u64..n {
+                match items.get(i).get_view(k0) {
+                    .Some(.Number { value }) => match parse_exact_i64(value.text) {
+                        .Some(x) => {
+                            if eval_ord_i64(x, rhs, cmp_op) {
+                                ctx.check_output(kn + 1u64)?
+                                if kn < 32u64 { stack_idx[kn] = i } else { spill.push(i) }
+                                kn = kn + 1u64
+                            }
+                            continue
+                        },
+                        .None => (),
+                    },
+                    _ => (),
+                }
+                break i
+            } else {
+                n
+            }
+            ctx.steps = ctx.steps + fb * 3u64
+            start_fallback = fb
+        },
+        .FieldArithCmpInt { arith_op, cmp_op, seg0, seg1, rhs } if pred_depth + 2u64 <= ctx.limits.max_depth && rem_steps / 5u64 >= n => {
+            let k0: view str = seg_key_view(c.segments[seg0])
+            let k1: view str = seg_key_view(c.segments[seg1])
+            let fb: u64 = for i in 0u64..n {
+                let elem: view std.json.Value = items.get(i)
+                match elem.get_view(k0) {
+                    .Some(.Number { value: n0 }) => match elem.get_view(k1) {
+                        .Some(.Number { value: n1 }) => match (parse_exact_i64(n0.text), parse_exact_i64(n1.text)) {
+                            (.Some(x), .Some(y)) => match try_i64_binop(arith_op, x, y) {
+                                .Some(p) => {
+                                    if eval_ord_i64(p, rhs, cmp_op) {
+                                        ctx.check_output(kn + 1u64)?
+                                        if kn < 32u64 { stack_idx[kn] = i } else { spill.push(i) }
+                                        kn = kn + 1u64
+                                    }
+                                    continue
+                                },
+                                .None => (),
+                            },
+                            _ => (),
+                        },
+                        _ => (),
+                    },
+                    _ => (),
+                }
+                break i
+            } else {
+                n
+            }
+            ctx.steps = ctx.steps + fb * 5u64
+            start_fallback = fb
+        },
+        _ => (),
+    }
+    for i in start_fallback..n {
+        let fc: Scope = .Data { val: items.get(i), index: .Some(i), key: .None, parent: scope }
+        if eval_bool(e, c, pred_id, fc, mut ctx, pred_depth)? {
+            ctx.check_output(kn + 1u64)?
+            if kn < 32u64 { stack_idx[kn] = i } else { spill.push(i) }
+            kn = kn + 1u64
+        }
+    }
+    ctx.charge(kn)?
+    ctx.check_output(kn)?
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    out.reserve(kn)
+    for k in 0u64..kn {
+        let idx: u64 = if k < 32u64 { stack_idx[k] } else { spill[k - 32u64] }
+        let mc: Scope = .Data { val: items.get(idx), index: .Some(k), key: .None, parent: scope }
+        let r: OwnedVal = eval_owned(e, c, body_id, mc, mut ctx, depth + 1u64)?
+        out.push(owned_to_json(move r))
+    }
+    .List { items: out }
+}
+
+priv fn eval_map_on_json_view(
+    e: Engine,
+    c: CompiledLogic,
+    src_val: std.json.Value,
+    body_id: u64,
+    plan: IterBodyPlan,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    match src_val {
+        .Null => .List { items: std.buf.new<std.json.Value>() },
+        .List { items } => eval_map_items(e, c, items, body_id, plan, scope, mut ctx, depth)?,
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            ctx.charge(n)?
+            ctx.check_output(n)?
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            out.reserve(n)
+            for i in 0u64..n {
+                let kview: view str = keys.get(i)
+                let child: Scope = .Data { val: values.get(i), index: .Some(i), key: .Some(kview), parent: scope }
+                let r: OwnedVal = eval_owned(e, c, body_id, child, mut ctx, depth + 1u64)?
+                out.push(owned_to_json(move r))
+            }
+            .List { items: out }
+        },
+        _ => {
+            ctx.check_output(1u64)?
+            let child: Scope = .Data { val: src_val, index: .Some(0u64), key: .None, parent: scope }
+            let r: OwnedVal = eval_owned(e, c, body_id, child, mut ctx, depth + 1u64)?
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            out.push(owned_to_json(move r))
+            .List { items: out }
+        },
+    }
+}
+
+priv fn eval_map_on_owned(
+    e: Engine,
+    c: CompiledLogic,
+    src_ov: OwnedVal,
+    body_id: u64,
+    plan: IterBodyPlan,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    match src_ov {
+        .Null => .List { items: std.buf.new<std.json.Value>() },
+        .List { items } => eval_map_items(e, c, items, body_id, plan, scope, mut ctx, depth)?,
+        .Obj { v } => eval_map_on_json_view(e, c, v.get(0u64), body_id, plan, scope, mut ctx, depth)?,
+        _ => {
+            let j: std.json.Value = owned_to_json_cloned(src_ov)
+            eval_map_on_json_view(e, c, j, body_id, plan, scope, mut ctx, depth)?
+        },
+    }
+}
+
+priv fn eval_filter_fast(
+    e: Engine,
+    c: CompiledLogic,
+    src_id: u64,
+    pred_id: u64,
+    plan: IterBodyPlan,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    let miss_null: bool = ctx.config.missing_var is .ReturnNull
+    match try_borrow_node(c, src_id, scope, miss_null) {
+        .Some(.HitView { v: src_val }) => {
+            fast_enter(mut ctx, depth + 1u64)?
+            return eval_filter_on_json_view(e, c, src_val, pred_id, plan, scope, mut ctx, depth)?
+        },
+        .Some(.Miss) => {
+            fast_enter(mut ctx, depth + 1u64)?
+            return .List { items: std.buf.new<std.json.Value>() }
+        },
+        .Some(.HitOwned { v: ov }) => {
+            fast_enter(mut ctx, depth + 1u64)?
+            return eval_filter_on_owned(e, c, ov, pred_id, plan, scope, mut ctx, depth)?
+        },
+        .Some(.HitReduceObj) => {
+            fast_enter(mut ctx, depth + 1u64)?
+            let ro: std.json.Value = scope_to_json_owned(scope)
+            return eval_filter_on_json_view(e, c, ro, pred_id, plan, scope, mut ctx, depth)?
+        },
+        .None => (),
+    }
+    let src_ov: OwnedVal = eval_owned(e, c, src_id, scope, mut ctx, depth + 1u64)?
+    eval_filter_on_owned(e, c, src_ov, pred_id, plan, scope, mut ctx, depth)?
+}
+
+priv fn eval_filter_items(
+    e: Engine,
+    c: CompiledLogic,
+    items: buf<std.json.Value>,
+    pred_id: u64,
+    plan: IterBodyPlan,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    let n: u64 = items.len()
+    ctx.charge(n)?
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if n == 0u64 {
+        return .List { items: out }
+    }
+    let rem_steps: u64 = if ctx.limits.max_steps >= ctx.steps { ctx.limits.max_steps - ctx.steps } else { 0u64 }
+    let start_fallback: u64 = 0u64
+    match plan {
+        .SelfCmpInt { op: cmp_op, rhs } if depth + 2u64 <= ctx.limits.max_depth && rem_steps / 3u64 >= n => {
+            let fb: u64 = for i in 0u64..n {
+                match items.get(i) {
+                    .Number { value } => match parse_exact_i64(value.text) {
+                        .Some(x) => {
+                            if eval_ord_i64(x, rhs, cmp_op) {
+                                ctx.check_output(out.len() + 1u64)?
+                                if out.len() == 0u64 {
+                                    out.reserve(std.num.min<u64>(n - i, 16u64))
+                                }
+                                out.push(items.get(i).clone())
+                            }
+                            continue
+                        },
+                        .None => (),
+                    },
+                    _ => (),
+                }
+                break i
+            } else {
+                n
+            }
+            ctx.steps = ctx.steps + fb * 3u64
+            if fb == n {
+                return .List { items: out }
+            }
+            start_fallback = fb
+        },
+        .FieldCmpInt { op: cmp_op, seg0, rhs } if depth + 2u64 <= ctx.limits.max_depth && rem_steps / 3u64 >= n => {
+            let k0: view str = seg_key_view(c.segments[seg0])
+            let fb: u64 = for i in 0u64..n {
+                match items.get(i).get_view(k0) {
+                    .Some(.Number { value }) => match parse_exact_i64(value.text) {
+                        .Some(x) => {
+                            if eval_ord_i64(x, rhs, cmp_op) {
+                                ctx.check_output(out.len() + 1u64)?
+                                if out.len() == 0u64 {
+                                    out.reserve(std.num.min<u64>(n - i, 16u64))
+                                }
+                                out.push(items.get(i).clone())
+                            }
+                            continue
+                        },
+                        .None => (),
+                    },
+                    _ => (),
+                }
+                break i
+            } else {
+                n
+            }
+            ctx.steps = ctx.steps + fb * 3u64
+            if fb == n {
+                return .List { items: out }
+            }
+            start_fallback = fb
+        },
+        .FieldArithCmpInt { arith_op, cmp_op, seg0, seg1, rhs } if depth + 3u64 <= ctx.limits.max_depth && rem_steps / 5u64 >= n => {
+            let k0: view str = seg_key_view(c.segments[seg0])
+            let k1: view str = seg_key_view(c.segments[seg1])
+            let fb: u64 = for i in 0u64..n {
+                let elem: view std.json.Value = items.get(i)
+                match elem.get_view(k0) {
+                    .Some(.Number { value: n0 }) => match elem.get_view(k1) {
+                        .Some(.Number { value: n1 }) => match (parse_exact_i64(n0.text), parse_exact_i64(n1.text)) {
+                            (.Some(x), .Some(y)) => match try_i64_binop(arith_op, x, y) {
+                                .Some(p) => {
+                                    if eval_ord_i64(p, rhs, cmp_op) {
+                                        ctx.check_output(out.len() + 1u64)?
+                                        if out.len() == 0u64 {
+                                            out.reserve(std.num.min<u64>(n - i, 16u64))
+                                        }
+                                        out.push(items.get(i).clone())
+                                    }
+                                    continue
+                                },
+                                .None => (),
+                            },
+                            _ => (),
+                        },
+                        _ => (),
+                    },
+                    _ => (),
+                }
+                break i
+            } else {
+                n
+            }
+            ctx.steps = ctx.steps + fb * 5u64
+            if fb == n {
+                return .List { items: out }
+            }
+            start_fallback = fb
+        },
+        _ => (),
+    }
+    for i in start_fallback..n {
+        let child: Scope = .Data { val: items.get(i), index: .Some(i), key: .None, parent: scope }
+        if eval_bool(e, c, pred_id, child, mut ctx, depth + 1u64)? {
+            ctx.check_output(out.len() + 1u64)?
+            out.push(items.get(i).clone())
+        }
+    }
+    .List { items: out }
+}
+
+priv fn eval_filter_on_json_view(
+    e: Engine,
+    c: CompiledLogic,
+    src_val: std.json.Value,
+    pred_id: u64,
+    plan: IterBodyPlan,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    match src_val {
+        .Null => .List { items: std.buf.new<std.json.Value>() },
+        .List { items } => eval_filter_items(e, c, items, pred_id, plan, scope, mut ctx, depth)?,
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            ctx.charge(n)?
+            let ob: std.json.ObjectBuilder = std.json.object()
+            let kept: u64 = 0u64
+            for i in 0u64..n {
+                let kview: view str = keys.get(i)
+                let child: Scope = .Data { val: values.get(i), index: .Some(i), key: .Some(kview), parent: scope }
+                if eval_bool(e, c, pred_id, child, mut ctx, depth + 1u64)? {
+                    kept = kept + 1u64
+                    ctx.check_output(kept)?
+                    ob.push(keys.get(i).clone(), values.get(i).clone())
+                }
+            }
+            .Obj { v: std.buf.one<std.json.Value>(ob.finish()) }
+        },
+        _ => fail LogicError.InvalidArguments { op: "filter", message: "expected array, object, or null" },
+    }
+}
+
+priv fn eval_filter_on_owned(
+    e: Engine,
+    c: CompiledLogic,
+    src_ov: OwnedVal,
+    pred_id: u64,
+    plan: IterBodyPlan,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    match src_ov {
+        .Null => .List { items: std.buf.new<std.json.Value>() },
+        .List { items } => eval_filter_items(e, c, items, pred_id, plan, scope, mut ctx, depth)?,
+        .Obj { v } => eval_filter_on_json_view(e, c, v.get(0u64), pred_id, plan, scope, mut ctx, depth)?,
+        _ => fail LogicError.InvalidArguments { op: "filter", message: "expected array, object, or null" },
+    }
+}
+
+priv fn eval_reduce_fast(
+    e: Engine,
+    c: CompiledLogic,
+    src_id: u64,
+    body_id: u64,
+    init_id: u64,
+    has_init: bool,
+    plan: IterBodyPlan,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    let acc: OwnedVal = if has_init {
+        eval_owned(e, c, init_id, scope, mut ctx, depth + 1u64)?
+    } else {
+        .Null
+    }
+    let miss_null: bool = ctx.config.missing_var is .ReturnNull
+    // Fast path 1: borrow `src` directly (`reduce(var("items"), ...)` / `reduce(var("scores"), ...)`)
+    match try_borrow_node(c, src_id, scope, miss_null) {
+        .Some(.HitView { v: src_val }) => {
+            fast_enter(mut ctx, depth + 1u64)?
+            return eval_reduce_on_json_view(e, c, src_val, body_id, plan, move acc, scope, mut ctx, depth)?
+        },
+        .Some(.Miss) => {
+            fast_enter(mut ctx, depth + 1u64)?
+            return acc
+        },
+        .Some(.HitOwned { v: ov }) => {
+            fast_enter(mut ctx, depth + 1u64)?
+            return eval_reduce_on_owned(e, c, ov, body_id, plan, move acc, scope, mut ctx, depth)?
+        },
+        .Some(.HitReduceObj) => {
+            fast_enter(mut ctx, depth + 1u64)?
+            let ro: std.json.Value = scope_to_json_owned(scope)
+            return eval_reduce_on_json_view(e, c, ro, body_id, plan, move acc, scope, mut ctx, depth)?
+        },
+        .None => (),
+    }
+    // Fast path 2: fused `reduce(filter(borrowable_list, pred), body, init)` — ZERO JSON object clones & zero heap allocs!
+    if src_id < c.fast_nodes.len() {
+        match c.fast_nodes[src_id] {
+            .IterOp { op: .Filter, src: inner_src, body: pred_id, plan: pred_plan, .. } => {
+                fast_enter(mut ctx, depth + 1u64)?
+                match try_borrow_node(c, inner_src, scope, miss_null) {
+                    .Some(.HitView { v: inner_val }) => {
+                        fast_enter(mut ctx, depth + 2u64)?
+                        match inner_val {
+                            .List { items } => {
+                                return eval_fused_filter_reduce_items(
+                                    e,
+                                    c,
+                                    items,
+                                    pred_id,
+                                    pred_plan,
+                                    body_id,
+                                    plan,
+                                    move acc,
+                                    scope,
+                                    mut ctx,
+                                    depth,
+                                )?
+                            },
+                            _ => {
+                                let fv: OwnedVal = eval_filter_on_json_view(e, c, inner_val, pred_id, pred_plan, scope, mut ctx, depth + 1u64)?
+                                return eval_reduce_on_owned(e, c, fv, body_id, plan, move acc, scope, mut ctx, depth)?
+                            },
+                        }
+                    },
+                    .Some(.Miss) => {
+                        fast_enter(mut ctx, depth + 2u64)?
+                        return acc
+                    },
+                    .Some(.HitOwned { v: ov }) => {
+                        fast_enter(mut ctx, depth + 2u64)?
+                        let fv: OwnedVal = eval_filter_on_owned(e, c, ov, pred_id, pred_plan, scope, mut ctx, depth + 1u64)?
+                        return eval_reduce_on_owned(e, c, fv, body_id, plan, move acc, scope, mut ctx, depth)?
+                    },
+                    .Some(.HitReduceObj) => {
+                        fast_enter(mut ctx, depth + 2u64)?
+                        let ro: std.json.Value = scope_to_json_owned(scope)
+                        let fv: OwnedVal = eval_filter_on_json_view(e, c, ro, pred_id, pred_plan, scope, mut ctx, depth + 1u64)?
+                        return eval_reduce_on_owned(e, c, fv, body_id, plan, move acc, scope, mut ctx, depth)?
+                    },
+                    .None => {
+                        let inner_ov: OwnedVal = eval_owned(e, c, inner_src, scope, mut ctx, depth + 2u64)?
+                        let fv: OwnedVal = eval_filter_on_owned(e, c, inner_ov, pred_id, pred_plan, scope, mut ctx, depth + 1u64)?
+                        return eval_reduce_on_owned(e, c, fv, body_id, plan, move acc, scope, mut ctx, depth)?
+                    },
+                }
+            },
+            _ => (),
+        }
+    }
+    let src_ov: OwnedVal = eval_owned(e, c, src_id, scope, mut ctx, depth + 1u64)?
+    eval_reduce_on_owned(e, c, src_ov, body_id, plan, move acc, scope, mut ctx, depth)?
+}
+
+priv fn eval_fused_filter_reduce_items(
+    e: Engine,
+    c: CompiledLogic,
+    items: buf<std.json.Value>,
+    pred_id: u64,
+    pred_plan: IterBodyPlan,
+    body_id: u64,
+    body_plan: IterBodyPlan,
+    move init: OwnedVal,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    let acc: OwnedVal = move init
+    let n: u64 = items.len()
+    ctx.charge(n)?
+    if n == 0u64 {
+        return acc
+    }
+    let pred_depth: u64 = depth + 2u64
+    let rem_steps: u64 = if ctx.limits.max_steps >= ctx.steps { ctx.limits.max_steps - ctx.steps } else { 0u64 }
+    // Zero-buffer ultra-fast path when reduce body is `accumulator + k` (never reads `current`!)
+    match body_plan {
+        .ReduceAccAddLit { k: add_k } => {
+            let kept_count: u64 = 0u64
+            let start_fallback: u64 = 0u64
+            match pred_plan {
+                .FieldArithCmpInt { arith_op, cmp_op, seg0, seg1, rhs } if pred_depth + 2u64 <= ctx.limits.max_depth && rem_steps / 5u64 >= n => {
+                    let k0: view str = seg_key_view(c.segments[seg0])
+                    let k1: view str = seg_key_view(c.segments[seg1])
+                    let fb: u64 = for i in 0u64..n {
+                        let elem: view std.json.Value = items.get(i)
+                        match elem.get_view(k0) {
+                            .Some(.Number { value: n0 }) => match elem.get_view(k1) {
+                                .Some(.Number { value: n1 }) => match (parse_exact_i64(n0.text), parse_exact_i64(n1.text)) {
+                                    (.Some(x), .Some(y)) => match try_i64_binop(arith_op, x, y) {
+                                        .Some(p) => {
+                                            if eval_ord_i64(p, rhs, cmp_op) {
+                                                kept_count = kept_count + 1u64
+                                                ctx.check_output(kept_count)?
+                                            }
+                                            continue
+                                        },
+                                        .None => (),
+                                    },
+                                    _ => (),
+                                },
+                                _ => (),
+                            },
+                            _ => (),
+                        }
+                        break i
+                    } else {
+                        n
+                    }
+                    ctx.steps = ctx.steps + fb * 5u64
+                    start_fallback = fb
+                },
+                .SelfCmpInt { op: cmp_op, rhs } if pred_depth + 1u64 <= ctx.limits.max_depth && rem_steps / 3u64 >= n => {
+                    let fb: u64 = for i in 0u64..n {
+                        match items.get(i) {
+                            .Number { value } => match parse_exact_i64(value.text) {
+                                .Some(x) => {
+                                    if eval_ord_i64(x, rhs, cmp_op) {
+                                        kept_count = kept_count + 1u64
+                                        ctx.check_output(kept_count)?
+                                    }
+                                    continue
+                                },
+                                .None => (),
+                            },
+                            _ => (),
+                        }
+                        break i
+                    } else {
+                        n
+                    }
+                    ctx.steps = ctx.steps + fb * 3u64
+                    start_fallback = fb
+                },
+                .FieldCmpInt { op: cmp_op, seg0, rhs } if pred_depth + 1u64 <= ctx.limits.max_depth && rem_steps / 3u64 >= n => {
+                    let k0: view str = seg_key_view(c.segments[seg0])
+                    let fb: u64 = for i in 0u64..n {
+                        match items.get(i).get_view(k0) {
+                            .Some(.Number { value }) => match parse_exact_i64(value.text) {
+                                .Some(x) => {
+                                    if eval_ord_i64(x, rhs, cmp_op) {
+                                        kept_count = kept_count + 1u64
+                                        ctx.check_output(kept_count)?
+                                    }
+                                    continue
+                                },
+                                .None => (),
+                            },
+                            _ => (),
+                        }
+                        break i
+                    } else {
+                        n
+                    }
+                    ctx.steps = ctx.steps + fb * 3u64
+                    start_fallback = fb
+                },
+                _ => (),
+            }
+            for i in start_fallback..n {
+                let fc: Scope = .Data { val: items.get(i), index: .Some(i), key: .None, parent: scope }
+                if eval_bool(e, c, pred_id, fc, mut ctx, pred_depth)? {
+                    kept_count = kept_count + 1u64
+                    ctx.check_output(kept_count)?
+                }
+            }
+            if kept_count == 0u64 {
+                return acc
+            }
+            ctx.charge(kept_count)?
+            let rem2: u64 = if ctx.limits.max_steps >= ctx.steps { ctx.limits.max_steps - ctx.steps } else { 0u64 }
+            if depth + 2u64 <= ctx.limits.max_depth && rem2 / 3u64 >= kept_count && kept_count <= 9223372036854775807u64 {
+                match acc {
+                    .Int { v: init_i } => match try_mul_i64(kept_count.to_i64(), add_k) {
+                        .Some(delta) => match try_add_i64(init_i, delta) {
+                            .Some(final_i) => {
+                                ctx.steps = ctx.steps + kept_count * 3u64
+                                return .Int { v: final_i }
+                            },
+                            .None => (),
+                        },
+                        .None => (),
+                    },
+                    _ => (),
+                }
+            }
+            for _k in 0u64..kept_count {
+                let next_acc: OwnedVal = {
+                    let rc: Scope = .Reduce { current: items.get(0u64), acc: acc, parent: scope }
+                    eval_owned(e, c, body_id, rc, mut ctx, depth + 1u64)?
+                }
+                acc = move next_acc
+            }
+            return acc
+        },
+        _ => (),
+    }
+    let stack_idx: [u64; 32] = [0u64; 32]
+    let spill: Vec<u64> = Vec.new<u64>()
+    let kn: u64 = 0u64
+    let start_fallback: u64 = 0u64
+    match pred_plan {
+        .FieldArithCmpInt { arith_op, cmp_op, seg0, seg1, rhs } if pred_depth + 2u64 <= ctx.limits.max_depth && rem_steps / 5u64 >= n => {
+            let k0: view str = seg_key_view(c.segments[seg0])
+            let k1: view str = seg_key_view(c.segments[seg1])
+            let fb: u64 = for i in 0u64..n {
+                let elem: view std.json.Value = items.get(i)
+                match elem.get_view(k0) {
+                    .Some(.Number { value: n0 }) => match elem.get_view(k1) {
+                        .Some(.Number { value: n1 }) => match (parse_exact_i64(n0.text), parse_exact_i64(n1.text)) {
+                            (.Some(x), .Some(y)) => match try_i64_binop(arith_op, x, y) {
+                                .Some(p) => {
+                                    if eval_ord_i64(p, rhs, cmp_op) {
+                                        ctx.check_output(kn + 1u64)?
+                                        if kn < 32u64 { stack_idx[kn] = i } else { spill.push(i) }
+                                        kn = kn + 1u64
+                                    }
+                                    continue
+                                },
+                                .None => (),
+                            },
+                            _ => (),
+                        },
+                        _ => (),
+                    },
+                    _ => (),
+                }
+                break i
+            } else {
+                n
+            }
+            ctx.steps = ctx.steps + fb * 5u64
+            start_fallback = fb
+        },
+        .SelfCmpInt { op: cmp_op, rhs } if pred_depth + 1u64 <= ctx.limits.max_depth && rem_steps / 3u64 >= n => {
+            let fb: u64 = for i in 0u64..n {
+                match items.get(i) {
+                    .Number { value } => match parse_exact_i64(value.text) {
+                        .Some(x) => {
+                            if eval_ord_i64(x, rhs, cmp_op) {
+                                ctx.check_output(kn + 1u64)?
+                                if kn < 32u64 { stack_idx[kn] = i } else { spill.push(i) }
+                                kn = kn + 1u64
+                            }
+                            continue
+                        },
+                        .None => (),
+                    },
+                    _ => (),
+                }
+                break i
+            } else {
+                n
+            }
+            ctx.steps = ctx.steps + fb * 3u64
+            start_fallback = fb
+        },
+        .FieldCmpInt { op: cmp_op, seg0, rhs } if pred_depth + 1u64 <= ctx.limits.max_depth && rem_steps / 3u64 >= n => {
+            let k0: view str = seg_key_view(c.segments[seg0])
+            let fb: u64 = for i in 0u64..n {
+                match items.get(i).get_view(k0) {
+                    .Some(.Number { value }) => match parse_exact_i64(value.text) {
+                        .Some(x) => {
+                            if eval_ord_i64(x, rhs, cmp_op) {
+                                ctx.check_output(kn + 1u64)?
+                                if kn < 32u64 { stack_idx[kn] = i } else { spill.push(i) }
+                                kn = kn + 1u64
+                            }
+                            continue
+                        },
+                        .None => (),
+                    },
+                    _ => (),
+                }
+                break i
+            } else {
+                n
+            }
+            ctx.steps = ctx.steps + fb * 3u64
+            start_fallback = fb
+        },
+        _ => (),
+    }
+    for i in start_fallback..n {
+        let fc: Scope = .Data { val: items.get(i), index: .Some(i), key: .None, parent: scope }
+        if eval_bool(e, c, pred_id, fc, mut ctx, pred_depth)? {
+            ctx.check_output(kn + 1u64)?
+            if kn < 32u64 { stack_idx[kn] = i } else { spill.push(i) }
+            kn = kn + 1u64
+        }
+    }
+    if kn == 0u64 {
+        return acc
+    }
+    ctx.charge(kn)?
+    for k in 0u64..kn {
+        let idx: u64 = if k < 32u64 { stack_idx[k] } else { spill[k - 32u64] }
+        let next_acc: OwnedVal = {
+            let rc: Scope = .Reduce { current: items.get(idx), acc: acc, parent: scope }
+            eval_owned(e, c, body_id, rc, mut ctx, depth + 1u64)?
+        }
+        acc = move next_acc
+    }
+    acc
+}
+
+priv fn eval_reduce_items(
+    e: Engine,
+    c: CompiledLogic,
+    items: buf<std.json.Value>,
+    body_id: u64,
+    plan: IterBodyPlan,
+    move init: OwnedVal,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    let acc: OwnedVal = move init
+    let n: u64 = items.len()
+    if n == 0u64 {
+        return acc
+    }
+    ctx.charge(n)?
+    let rem_steps: u64 = if ctx.limits.max_steps >= ctx.steps { ctx.limits.max_steps - ctx.steps } else { 0u64 }
+    let start_fallback: u64 = 0u64
+    match acc {
+        .Int { v: init_i } => match plan {
+            .ReduceSelfAcc { op: aop } if depth + 2u64 <= ctx.limits.max_depth && rem_steps / 3u64 >= n => {
+                let acc_i: i64 = init_i
+                let fb: u64 = for i in 0u64..n {
+                    match items.get(i) {
+                        .Number { value } => match parse_exact_i64(value.text) {
+                            .Some(x) => match try_i64_binop(aop, acc_i, x) {
+                                .Some(next_i) => {
+                                    acc_i = next_i
+                                    continue
+                                },
+                                .None => (),
+                            },
+                            .None => (),
+                        },
+                        _ => (),
+                    }
+                    break i
+                } else {
+                    n
+                }
+                ctx.steps = ctx.steps + fb * 3u64
+                if fb == n {
+                    return .Int { v: acc_i }
+                }
+                acc = .Int { v: acc_i }
+                start_fallback = fb
+            },
+            .ReduceAccAddLit { k: add_k } if depth + 2u64 <= ctx.limits.max_depth && rem_steps / 3u64 >= n && n <= 9223372036854775807u64 => {
+                match try_mul_i64(n.to_i64(), add_k) {
+                    .Some(delta) => match try_add_i64(init_i, delta) {
+                        .Some(res) => {
+                            ctx.steps = ctx.steps + n * 3u64
+                            return .Int { v: res }
+                        },
+                        .None => (),
+                    },
+                    .None => (),
+                }
+            },
+            .ReduceSumProdFields { seg0, seg1 } if depth + 3u64 <= ctx.limits.max_depth && rem_steps / 5u64 >= n => {
+                let k0: view str = seg_key_view(c.segments[seg0])
+                let k1: view str = seg_key_view(c.segments[seg1])
+                let acc_i: i64 = init_i
+                let fb: u64 = for i in 0u64..n {
+                    let elem: view std.json.Value = items.get(i)
+                    match elem.get_view(k0) {
+                        .Some(.Number { value: n0 }) => match elem.get_view(k1) {
+                            .Some(.Number { value: n1 }) => match (parse_exact_i64(n0.text), parse_exact_i64(n1.text)) {
+                                (.Some(x), .Some(y)) => match try_mul_i64(x, y) {
+                                    .Some(p) => match try_add_i64(acc_i, p) {
+                                        .Some(s) => {
+                                            acc_i = s
+                                            continue
+                                        },
+                                        .None => (),
+                                    },
+                                    .None => (),
+                                },
+                                _ => (),
+                            },
+                            _ => (),
+                        },
+                        _ => (),
+                    }
+                    break i
+                } else {
+                    n
+                }
+                ctx.steps = ctx.steps + fb * 5u64
+                if fb == n {
+                    return .Int { v: acc_i }
+                }
+                acc = .Int { v: acc_i }
+                start_fallback = fb
+            },
+            _ => (),
+        },
+        _ => (),
+    }
+    for i in start_fallback..n {
+        let next_acc: OwnedVal = {
+            let child: Scope = .Reduce { current: items.get(i), acc: acc, parent: scope }
+            eval_owned(e, c, body_id, child, mut ctx, depth + 1u64)?
+        }
+        acc = move next_acc
+    }
+    acc
+}
+
+priv fn eval_reduce_on_json_view(
+    e: Engine,
+    c: CompiledLogic,
+    src_val: std.json.Value,
+    body_id: u64,
+    plan: IterBodyPlan,
+    move init: OwnedVal,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    let acc: OwnedVal = move init
+    match src_val {
+        .List { items } => eval_reduce_items(e, c, items, body_id, plan, move acc, scope, mut ctx, depth)?,
+        .Object { values, .. } => eval_reduce_items(e, c, values, body_id, plan, move acc, scope, mut ctx, depth)?,
+        _ => acc,
+    }
+}
+
+priv fn eval_reduce_on_owned(
+    e: Engine,
+    c: CompiledLogic,
+    src_ov: OwnedVal,
+    body_id: u64,
+    plan: IterBodyPlan,
+    move init: OwnedVal,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    let acc: OwnedVal = move init
+    match src_ov {
+        .List { items } => eval_reduce_items(e, c, items, body_id, plan, move acc, scope, mut ctx, depth)?,
+        .Obj { v } => eval_reduce_on_json_view(e, c, v.get(0u64), body_id, plan, move acc, scope, mut ctx, depth)?,
+        _ => acc,
+    }
+}
+
+priv fn eval_quantifier_fast(
+    e: Engine,
+    c: CompiledLogic,
+    op: OpKind,
+    src_id: u64,
+    pred_id: u64,
+    plan: IterBodyPlan,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> bool fails { LogicError } {
+    let empty_ans: bool = op is .None
+    let short_on: bool = !(op is .All)
+    let short_ret: bool = op is .Some
+    let miss_null: bool = ctx.config.missing_var is .ReturnNull
+    match try_borrow_node(c, src_id, scope, miss_null) {
+        .Some(.HitView { v: src_val }) => {
+            fast_enter(mut ctx, depth + 1u64)?
+            return eval_quantifier_on_json_view(e, c, src_val, pred_id, plan, empty_ans, short_on, short_ret, scope, mut ctx, depth)?
+        },
+        .Some(.Miss) => {
+            fast_enter(mut ctx, depth + 1u64)?
+            return empty_ans
+        },
+        .Some(.HitOwned { v: ov }) => {
+            fast_enter(mut ctx, depth + 1u64)?
+            return eval_quantifier_on_owned(e, c, ov, pred_id, plan, empty_ans, short_on, short_ret, scope, mut ctx, depth)?
+        },
+        .Some(.HitReduceObj) => {
+            fast_enter(mut ctx, depth + 1u64)?
+            let ro: std.json.Value = scope_to_json_owned(scope)
+            return eval_quantifier_on_json_view(e, c, ro, pred_id, plan, empty_ans, short_on, short_ret, scope, mut ctx, depth)?
+        },
+        .None => (),
+    }
+    let src_ov: OwnedVal = eval_owned(e, c, src_id, scope, mut ctx, depth + 1u64)?
+    eval_quantifier_on_owned(e, c, src_ov, pred_id, plan, empty_ans, short_on, short_ret, scope, mut ctx, depth)?
+}
+
+priv fn eval_quantifier_items(
+    e: Engine,
+    c: CompiledLogic,
+    items: buf<std.json.Value>,
+    pred_id: u64,
+    plan: IterBodyPlan,
+    empty_ans: bool,
+    short_on: bool,
+    short_ret: bool,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> bool fails { LogicError } {
+    let n: u64 = items.len()
+    if n == 0u64 {
+        return empty_ans
+    }
+    ctx.charge(n)?
+    let rem_steps: u64 = if ctx.limits.max_steps >= ctx.steps { ctx.limits.max_steps - ctx.steps } else { 0u64 }
+    let start_fallback: u64 = 0u64
+    match plan {
+        .SelfCmpInt { op: cmp_op, rhs } if depth + 2u64 <= ctx.limits.max_depth && rem_steps / 3u64 >= n => {
+            let fb: u64 = for i in 0u64..n {
+                match items.get(i) {
+                    .Number { value } => match parse_exact_i64(value.text) {
+                        .Some(x) => {
+                            if eval_ord_i64(x, rhs, cmp_op) == short_on {
+                                ctx.steps = ctx.steps + (i + 1u64) * 3u64
+                                return short_ret
+                            }
+                            continue
+                        },
+                        .None => (),
+                    },
+                    _ => (),
+                }
+                break i
+            } else {
+                n
+            }
+            ctx.steps = ctx.steps + fb * 3u64
+            if fb == n {
+                return !short_ret
+            }
+            start_fallback = fb
+        },
+        .FieldCmpInt { op: cmp_op, seg0, rhs } if depth + 2u64 <= ctx.limits.max_depth && rem_steps / 3u64 >= n => {
+            let k0: view str = seg_key_view(c.segments[seg0])
+            let fb: u64 = for i in 0u64..n {
+                match items.get(i).get_view(k0) {
+                    .Some(.Number { value }) => match parse_exact_i64(value.text) {
+                        .Some(x) => {
+                            if eval_ord_i64(x, rhs, cmp_op) == short_on {
+                                ctx.steps = ctx.steps + (i + 1u64) * 3u64
+                                return short_ret
+                            }
+                            continue
+                        },
+                        .None => (),
+                    },
+                    _ => (),
+                }
+                break i
+            } else {
+                n
+            }
+            ctx.steps = ctx.steps + fb * 3u64
+            if fb == n {
+                return !short_ret
+            }
+            start_fallback = fb
+        },
+        .FieldArithCmpInt { arith_op, cmp_op, seg0, seg1, rhs } if depth + 3u64 <= ctx.limits.max_depth && rem_steps / 5u64 >= n => {
+            let k0: view str = seg_key_view(c.segments[seg0])
+            let k1: view str = seg_key_view(c.segments[seg1])
+            let fb: u64 = for i in 0u64..n {
+                let elem: view std.json.Value = items.get(i)
+                match elem.get_view(k0) {
+                    .Some(.Number { value: n0 }) => match elem.get_view(k1) {
+                        .Some(.Number { value: n1 }) => match (parse_exact_i64(n0.text), parse_exact_i64(n1.text)) {
+                            (.Some(x), .Some(y)) => match try_i64_binop(arith_op, x, y) {
+                                .Some(p) => {
+                                    if eval_ord_i64(p, rhs, cmp_op) == short_on {
+                                        ctx.steps = ctx.steps + (i + 1u64) * 5u64
+                                        return short_ret
+                                    }
+                                    continue
+                                },
+                                .None => (),
+                            },
+                            _ => (),
+                        },
+                        _ => (),
+                    },
+                    _ => (),
+                }
+                break i
+            } else {
+                n
+            }
+            ctx.steps = ctx.steps + fb * 5u64
+            if fb == n {
+                return !short_ret
+            }
+            start_fallback = fb
+        },
+        _ => (),
+    }
+    for i in start_fallback..n {
+        let child: Scope = .Data { val: items.get(i), index: .Some(i), key: .None, parent: scope }
+        if eval_bool(e, c, pred_id, child, mut ctx, depth + 1u64)? == short_on {
+            return short_ret
+        }
+    }
+    !short_ret
+}
+
+priv fn eval_quantifier_on_json_view(
+    e: Engine,
+    c: CompiledLogic,
+    src_val: std.json.Value,
+    pred_id: u64,
+    plan: IterBodyPlan,
+    empty_ans: bool,
+    short_on: bool,
+    short_ret: bool,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> bool fails { LogicError } {
+    match src_val {
+        .List { items } => eval_quantifier_items(e, c, items, pred_id, plan, empty_ans, short_on, short_ret, scope, mut ctx, depth)?,
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            if n == 0u64 {
+                return empty_ans
+            }
+            ctx.charge(n)?
+            for i in 0u64..n {
+                let kview: view str = keys.get(i)
+                let child: Scope = .Data { val: values.get(i), index: .Some(i), key: .Some(kview), parent: scope }
+                if eval_bool(e, c, pred_id, child, mut ctx, depth + 1u64)? == short_on {
+                    return short_ret
+                }
+            }
+            !short_ret
+        },
+        _ => empty_ans,
+    }
+}
+
+priv fn eval_quantifier_on_owned(
+    e: Engine,
+    c: CompiledLogic,
+    src_ov: OwnedVal,
+    pred_id: u64,
+    plan: IterBodyPlan,
+    empty_ans: bool,
+    short_on: bool,
+    short_ret: bool,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> bool fails { LogicError } {
+    match src_ov {
+        .List { items } => eval_quantifier_items(e, c, items, pred_id, plan, empty_ans, short_on, short_ret, scope, mut ctx, depth)?,
+        .Obj { v } => eval_quantifier_on_json_view(e, c, v.get(0u64), pred_id, plan, empty_ans, short_on, short_ret, scope, mut ctx, depth)?,
+        _ => empty_ans,
+    }
+}
+
+// --- Zero-Copy `in`, `cat`, `substr`, `missing`, `missing_some` ---
+
+priv fn eval_in2(
+    e: Engine,
+    c: CompiledLogic,
+    needle_id: u64,
+    hay_id: u64,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> bool fails { LogicError } {
+    let miss_null: bool = ctx.config.missing_var is .ReturnNull
+    // Ultra-fast zero-copy path when `needle` is a string literal (e.g. `in("vip", var("tags"))`, `in("pro", var("plan"))`)!
+    if needle_id < c.fast_nodes.len() {
+        match c.fast_nodes[needle_id] {
+            .LitStr { node_id, .. } => {
+                fast_enter(mut ctx, depth + 1u64)?
+                let ns: view str = lit_str_view(c, node_id)
+                match try_borrow_node(c, hay_id, scope, miss_null) {
+                    .Some(.HitView { v: hv }) => {
+                        fast_enter(mut ctx, depth + 1u64)?
+                        match hv {
+                            .Str { value: hs } => return hs.contains(ns),
+                            .List { items } => {
+                                let n: u64 = items.len()
+                                ctx.charge(n)?
+                                for i in 0u64..n {
+                                    match items.get(i) {
+                                        .Str { value: elem } => if elem == ns { return true },
+                                        _ => (),
+                                    }
+                                }
+                                return false
+                            },
+                            _ => return false,
+                        }
+                    },
+                    .Some(.Miss) => {
+                        fast_enter(mut ctx, depth + 1u64)?
+                        return false
+                    },
+                    .Some(.HitOwned { v: hov }) => {
+                        fast_enter(mut ctx, depth + 1u64)?
+                        match hov {
+                            .Str { v: hs } => return hs.contains(ns),
+                            .List { items } => {
+                                let n: u64 = items.len()
+                                ctx.charge(n)?
+                                for i in 0u64..n {
+                                    match items.get(i) {
+                                        .Str { value: elem } => if elem == ns { return true },
+                                        _ => (),
+                                    }
+                                }
+                                return false
+                            },
+                            _ => return false,
+                        }
+                    },
+                    .Some(.HitReduceObj) => {
+                        fast_enter(mut ctx, depth + 1u64)?
+                        return false
+                    },
+                    .None => {
+                        let hov: OwnedVal = eval_owned(e, c, hay_id, scope, mut ctx, depth + 1u64)?
+                        return match hov {
+                            .Str { v: hs } => hs.contains(ns),
+                            .List { items } => {
+                                let n: u64 = items.len()
+                                ctx.charge(n)?
+                                for i in 0u64..n {
+                                    match items.get(i) {
+                                        .Str { value: elem } => if elem == ns { return true },
+                                        _ => (),
+                                    }
+                                }
+                                false
+                            },
+                            _ => false,
+                        }
+                    },
+                }
+            },
+            _ => (),
+        }
+    }
+    let needle: OwnedVal = eval_owned(e, c, needle_id, scope, mut ctx, depth + 1u64)?
+    match try_borrow_node(c, hay_id, scope, miss_null) {
+        .Some(.HitView { v: hv }) => {
+            fast_enter(mut ctx, depth + 1u64)?
+            match hv {
+                .Str { value: hs } => match needle {
+                    .Str { v: ns } => return hs.contains(ns),
+                    _ => return false,
+                },
+                .List { items } => {
+                    let n: u64 = items.len()
+                    ctx.charge(n)?
+                    let nj: std.json.Value = owned_to_json(move needle)
+                    for i in 0u64..n {
+                        if strict_eq(items.get(i), nj, ctx.limits.max_depth)? {
+                            return true
+                        }
+                    }
+                    return false
+                },
+                _ => return false,
+            }
+        },
+        .Some(.Miss) | .Some(.HitReduceObj) => {
+            fast_enter(mut ctx, depth + 1u64)?
+            return false
+        },
+        .Some(.HitOwned { v: hov }) => {
+            fast_enter(mut ctx, depth + 1u64)?
+            return in_owned_haystack(move needle, hov, mut ctx)?
+        },
+        .None => (),
+    }
+    let hay: OwnedVal = eval_owned(e, c, hay_id, scope, mut ctx, depth + 1u64)?
+    in_owned_haystack(move needle, hay, mut ctx)?
+}
+
+priv fn in_owned_haystack(move needle: OwnedVal, hay: OwnedVal, mut ctx: EvalContext) -> bool fails { LogicError } {
+    match hay {
+        .Str { v: hs } => match move needle {
+            .Str { v: ns } => hs.contains(ns),
+            _ => false,
+        },
+        .List { items } => {
+            let n: u64 = items.len()
+            ctx.charge(n)?
+            let nj: std.json.Value = owned_to_json(move needle)
+            for i in 0u64..n {
+                if strict_eq(items.get(i), nj, ctx.limits.max_depth)? {
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+@inline
+priv fn push_checked_str(mut out: str, piece: str, max_bytes: u64, limit: u64) fails { LogicError } {
+    if piece.len() > max_bytes || out.len() > max_bytes - piece.len() {
+        fail LogicError.MaxOutputExceeded { limit }
+    }
+    out.push(piece)
+}
+
+priv fn append_json_view_to_cat(
+    mut out: str,
+    v: std.json.Value,
+    max_bytes: u64,
+    mut ctx: EvalContext,
+) fails { LogicError } {
+    match v {
+        .Null => (),
+        .Bool { value } => push_checked_str(mut out, if value { "true" } else { "false" }, max_bytes, ctx.limits.max_output_items)?,
+        .Str { value } => push_checked_str(mut out, value, max_bytes, ctx.limits.max_output_items)?,
+        .Number { value } => push_checked_str(mut out, value.text, max_bytes, ctx.limits.max_output_items)?,
+        .List { items } => {
+            ctx.charge(items.len())?
+            for j in 0u64..items.len() {
+                match items.get(j) {
+                    .Null => (),
+                    .Bool { value } => push_checked_str(mut out, if value { "true" } else { "false" }, max_bytes, ctx.limits.max_output_items)?,
+                    .Str { value } => push_checked_str(mut out, value, max_bytes, ctx.limits.max_output_items)?,
+                    .Number { value } => push_checked_str(mut out, value.text, max_bytes, ctx.limits.max_output_items)?,
+                    other => {
+                        let enc: str = other.encode()
+                        push_checked_str(mut out, enc, max_bytes, ctx.limits.max_output_items)?
+                    },
+                }
+            }
+        },
+        .Object { .. } => {
+            let enc: str = v.encode()
+            push_checked_str(mut out, enc, max_bytes, ctx.limits.max_output_items)?
+        },
+    }
+}
+
+priv fn append_owned_to_cat(
+    mut out: str,
+    ov: OwnedVal,
+    max_bytes: u64,
+    mut ctx: EvalContext,
+) fails { LogicError } {
+    match ov {
+        .Null => (),
+        .Bool { v } => push_checked_str(mut out, if v { "true" } else { "false" }, max_bytes, ctx.limits.max_output_items)?,
+        .Int { v } => {
+            out.push_i64(v)
+            if out.len() > max_bytes {
+                fail LogicError.MaxOutputExceeded { limit: ctx.limits.max_output_items }
+            }
+        },
+        .Float { v } => {
+            let j: std.json.Value = value_from_f64_clean(v)
+            append_json_view_to_cat(mut out, j, max_bytes, mut ctx)?
+        },
+        .Str { v } => push_checked_str(mut out, v, max_bytes, ctx.limits.max_output_items)?,
+        .List { items } => {
+            ctx.charge(items.len())?
+            for j in 0u64..items.len() {
+                match items.get(j) {
+                    .Null => (),
+                    .Bool { value } => push_checked_str(mut out, if value { "true" } else { "false" }, max_bytes, ctx.limits.max_output_items)?,
+                    .Str { value } => push_checked_str(mut out, value, max_bytes, ctx.limits.max_output_items)?,
+                    .Number { value } => push_checked_str(mut out, value.text, max_bytes, ctx.limits.max_output_items)?,
+                    other => {
+                        let enc: str = other.encode()
+                        push_checked_str(mut out, enc, max_bytes, ctx.limits.max_output_items)?
+                    },
+                }
+            }
+        },
+        .Obj { v } => append_json_view_to_cat(mut out, v.get(0u64), max_bytes, mut ctx)?,
+    }
+}
+
+priv fn eval_cat_fast(
+    e: Engine,
+    c: CompiledLogic,
+    arg_start: u64,
+    arg_len: u64,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    if arg_len == 0u64 {
+        return .Str { v: "" }
+    }
+    let max_bytes: u64 = ctx.limits.max_output_items * 64u64
+    let out: str = ""
+    let miss_null: bool = ctx.config.missing_var is .ReturnNull
+    for i in 0u64..arg_len {
+        let cid: u64 = c.children[arg_start + i]
+        if cid < c.fast_nodes.len() {
+            match c.fast_nodes[cid] {
+                .LitStr { node_id, .. } => {
+                    fast_enter(mut ctx, depth + 1u64)?
+                    push_checked_str(mut out, lit_str_view(c, node_id), max_bytes, ctx.limits.max_output_items)?
+                    continue
+                },
+                .LitInt { v } => {
+                    fast_enter(mut ctx, depth + 1u64)?
+                    out.push_i64(v)
+                    if out.len() > max_bytes {
+                        fail LogicError.MaxOutputExceeded { limit: ctx.limits.max_output_items }
+                    }
+                    continue
+                },
+                .LitNull => {
+                    fast_enter(mut ctx, depth + 1u64)?
+                    continue
+                },
+                .LitBool { v } => {
+                    fast_enter(mut ctx, depth + 1u64)?
+                    push_checked_str(mut out, if v { "true" } else { "false" }, max_bytes, ctx.limits.max_output_items)?
+                    continue
+                },
+                .SubstrOp { arg_start: sa, arg_len: sl } => {
+                    fast_enter(mut ctx, depth + 1u64)?
+                    append_substr_to_cat(e, c, sa, sl, scope, mut out, max_bytes, mut ctx, depth + 1u64)?
+                    continue
+                },
+                _ => (),
+            }
+        }
+        match try_borrow_node(c, cid, scope, miss_null) {
+            .Some(.HitView { v }) => {
+                fast_enter(mut ctx, depth + 1u64)?
+                append_json_view_to_cat(mut out, v, max_bytes, mut ctx)?
+            },
+            .Some(.HitOwned { v }) => {
+                fast_enter(mut ctx, depth + 1u64)?
+                append_owned_to_cat(mut out, v, max_bytes, mut ctx)?
+            },
+            .Some(.Miss) => {
+                fast_enter(mut ctx, depth + 1u64)?
+            },
+            .Some(.HitReduceObj) => {
+                fast_enter(mut ctx, depth + 1u64)?
+                let ro: std.json.Value = scope_to_json_owned(scope)
+                append_json_view_to_cat(mut out, ro, max_bytes, mut ctx)?
+            },
+            .None => {
+                let av: OwnedVal = eval_owned(e, c, cid, scope, mut ctx, depth + 1u64)?
+                append_owned_to_cat(mut out, av, max_bytes, mut ctx)?
+            },
+        }
+    }
+    .Str { v: out }
+}
+
+@inline
+priv fn eval_whole_i64_arg(
+    e: Engine,
+    c: CompiledLogic,
+    id: u64,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> Option<i64> fails { LogicError } {
+    if id < c.fast_nodes.len() {
+        match c.fast_nodes[id] {
+            .LitInt { v } => {
+                fast_enter(mut ctx, depth)?
+                return .Some(v)
+            },
+            _ => (),
+        }
+    }
+    match eval_num_coerce(e, c, id, scope, mut ctx, depth)? {
+        .Int { v } => .Some(v),
+        .Float { v: f } => {
+            if std.f64.trunc(f) == f && f >= -9007199254740992.0f64 && f <= 9007199254740992.0f64 {
+                .Some(f.to_i64())
+            } else {
+                .None
+            }
+        },
+        .NotNum => .None,
+    }
+}
+
+priv fn append_substr_to_cat(
+    e: Engine,
+    c: CompiledLogic,
+    arg_start: u64,
+    arg_len: u64,
+    scope: Scope,
+    mut out: str,
+    max_bytes: u64,
+    mut ctx: EvalContext,
+    depth: u64,
+) fails { LogicError } {
+    if arg_len == 0u64 {
+        return
+    }
+    let a0: u64 = c.children[arg_start]
+    let miss_null: bool = ctx.config.missing_var is .ReturnNull
+    match try_borrow_node(c, a0, scope, miss_null) {
+        .Some(.HitView { v: v0 }) => {
+            fast_enter(mut ctx, depth + 1u64)?
+            match v0 {
+                .Str { value: text } => {
+                    if arg_len == 1u64 {
+                        push_checked_str(mut out, text, max_bytes, ctx.limits.max_output_items)?
+                        return
+                    }
+                    let start: i64 = eval_whole_i64_arg(e, c, c.children[arg_start + 1u64], scope, mut ctx, depth + 1u64)? ?? 0i64
+                    let len_opt: Option<i64> = if arg_len >= 3u64 {
+                        eval_whole_i64_arg(e, c, c.children[arg_start + 2u64], scope, mut ctx, depth + 1u64)?
+                    } else {
+                        .None
+                    }
+                    let piece: view str = eval_substr_view(text, start, len_opt)
+                    push_checked_str(mut out, piece, max_bytes, ctx.limits.max_output_items)?
+                    return
+                },
+                _ => {
+                    let text: str = value_to_string(v0)
+                    if arg_len == 1u64 {
+                        push_checked_str(mut out, text, max_bytes, ctx.limits.max_output_items)?
+                        return
+                    }
+                    let start: i64 = eval_whole_i64_arg(e, c, c.children[arg_start + 1u64], scope, mut ctx, depth + 1u64)? ?? 0i64
+                    let len_opt: Option<i64> = if arg_len >= 3u64 {
+                        eval_whole_i64_arg(e, c, c.children[arg_start + 2u64], scope, mut ctx, depth + 1u64)?
+                    } else {
+                        .None
+                    }
+                    let piece: view str = eval_substr_view(text, start, len_opt)
+                    push_checked_str(mut out, piece, max_bytes, ctx.limits.max_output_items)?
+                    return
+                },
+            }
+        },
+        .Some(.Miss) => {
+            fast_enter(mut ctx, depth + 1u64)?
+            if arg_len >= 2u64 {
+                let _ = eval_whole_i64_arg(e, c, c.children[arg_start + 1u64], scope, mut ctx, depth + 1u64)?
+            }
+            if arg_len >= 3u64 {
+                let _ = eval_whole_i64_arg(e, c, c.children[arg_start + 2u64], scope, mut ctx, depth + 1u64)?
+            }
+            return
+        },
+        .Some(.HitOwned { v: ov0 }) => {
+            fast_enter(mut ctx, depth + 1u64)?
+            let text: str = owned_to_string(ov0)
+            if arg_len == 1u64 {
+                push_checked_str(mut out, text, max_bytes, ctx.limits.max_output_items)?
+                return
+            }
+            let start: i64 = eval_whole_i64_arg(e, c, c.children[arg_start + 1u64], scope, mut ctx, depth + 1u64)? ?? 0i64
+            let len_opt: Option<i64> = if arg_len >= 3u64 {
+                eval_whole_i64_arg(e, c, c.children[arg_start + 2u64], scope, mut ctx, depth + 1u64)?
+            } else {
+                .None
+            }
+            let piece: view str = eval_substr_view(text, start, len_opt)
+            push_checked_str(mut out, piece, max_bytes, ctx.limits.max_output_items)?
+            return
+        },
+        .Some(.HitReduceObj) => {
+            fast_enter(mut ctx, depth + 1u64)?
+            let text: str = scope_to_json_owned(scope).encode()
+            if arg_len == 1u64 {
+                push_checked_str(mut out, text, max_bytes, ctx.limits.max_output_items)?
+                return
+            }
+            let start: i64 = eval_whole_i64_arg(e, c, c.children[arg_start + 1u64], scope, mut ctx, depth + 1u64)? ?? 0i64
+            let len_opt: Option<i64> = if arg_len >= 3u64 {
+                eval_whole_i64_arg(e, c, c.children[arg_start + 2u64], scope, mut ctx, depth + 1u64)?
+            } else {
+                .None
+            }
+            let piece: view str = eval_substr_view(text, start, len_opt)
+            push_checked_str(mut out, piece, max_bytes, ctx.limits.max_output_items)?
+            return
+        },
+        .None => (),
+    }
+    let ov: OwnedVal = eval_substr_fast(e, c, arg_start, arg_len, scope, mut ctx, depth)?
+    append_owned_to_cat(mut out, ov, max_bytes, mut ctx)?
+}
+
+priv fn owned_to_string(ov: OwnedVal) -> str {
+    match ov {
+        .Null => "",
+        .Bool { v } => if v { "true" } else { "false" },
+        .Int { v } => {
+            let s: str = ""
+            s.push_i64(v)
+            s
+        },
+        .Float { v } => value_to_string(value_from_f64_clean(v)),
+        .Str { v } => v.clone(),
+        .List { .. } | .Obj { .. } => owned_to_json_cloned(ov).encode(),
+    }
+}
+
+priv fn eval_substr_fast(
+    e: Engine,
+    c: CompiledLogic,
+    arg_start: u64,
+    arg_len: u64,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    if arg_len == 0u64 {
+        return .Str { v: "" }
+    }
+    let a0: u64 = c.children[arg_start]
+    let miss_null: bool = ctx.config.missing_var is .ReturnNull
+    match try_borrow_node(c, a0, scope, miss_null) {
+        .Some(.HitView { v: v0 }) => {
+            fast_enter(mut ctx, depth + 1u64)?
+            match v0 {
+                .Str { value: text } => {
+                    if arg_len == 1u64 {
+                        return .Str { v: text.clone() }
+                    }
+                    let start: i64 = eval_whole_i64_arg(e, c, c.children[arg_start + 1u64], scope, mut ctx, depth + 1u64)? ?? 0i64
+                    let len_opt: Option<i64> = if arg_len >= 3u64 {
+                        eval_whole_i64_arg(e, c, c.children[arg_start + 2u64], scope, mut ctx, depth + 1u64)?
+                    } else {
+                        .None
+                    }
+                    return .Str { v: eval_substr(text, start, len_opt) }
+                },
+                _ => {
+                    let text: str = value_to_string(v0)
+                    if arg_len == 1u64 {
+                        return .Str { v: text }
+                    }
+                    let start: i64 = eval_whole_i64_arg(e, c, c.children[arg_start + 1u64], scope, mut ctx, depth + 1u64)? ?? 0i64
+                    let len_opt: Option<i64> = if arg_len >= 3u64 {
+                        eval_whole_i64_arg(e, c, c.children[arg_start + 2u64], scope, mut ctx, depth + 1u64)?
+                    } else {
+                        .None
+                    }
+                    return .Str { v: eval_substr(text, start, len_opt) }
+                },
+            }
+        },
+        .Some(.Miss) => {
+            fast_enter(mut ctx, depth + 1u64)?
+            if arg_len >= 2u64 {
+                let _ = eval_whole_i64_arg(e, c, c.children[arg_start + 1u64], scope, mut ctx, depth + 1u64)?
+            }
+            if arg_len >= 3u64 {
+                let _ = eval_whole_i64_arg(e, c, c.children[arg_start + 2u64], scope, mut ctx, depth + 1u64)?
+            }
+            return .Str { v: "" }
+        },
+        .Some(.HitOwned { v: ov0 }) => {
+            fast_enter(mut ctx, depth + 1u64)?
+            let text: str = owned_to_string(ov0)
+            if arg_len == 1u64 {
+                return .Str { v: text }
+            }
+            let start: i64 = eval_whole_i64_arg(e, c, c.children[arg_start + 1u64], scope, mut ctx, depth + 1u64)? ?? 0i64
+            let len_opt: Option<i64> = if arg_len >= 3u64 {
+                eval_whole_i64_arg(e, c, c.children[arg_start + 2u64], scope, mut ctx, depth + 1u64)?
+            } else {
+                .None
+            }
+            return .Str { v: eval_substr(text, start, len_opt) }
+        },
+        .Some(.HitReduceObj) => {
+            fast_enter(mut ctx, depth + 1u64)?
+            let text: str = scope_to_json_owned(scope).encode()
+            if arg_len == 1u64 {
+                return .Str { v: text }
+            }
+            let start: i64 = eval_whole_i64_arg(e, c, c.children[arg_start + 1u64], scope, mut ctx, depth + 1u64)? ?? 0i64
+            let len_opt: Option<i64> = if arg_len >= 3u64 {
+                eval_whole_i64_arg(e, c, c.children[arg_start + 2u64], scope, mut ctx, depth + 1u64)?
+            } else {
+                .None
+            }
+            return .Str { v: eval_substr(text, start, len_opt) }
+        },
+        .None => (),
+    }
+    let v0: OwnedVal = eval_owned(e, c, a0, scope, mut ctx, depth + 1u64)?
+    let text: str = owned_to_string(v0)
+    if arg_len == 1u64 {
+        return .Str { v: text }
+    }
+    let start: i64 = eval_whole_i64_arg(e, c, c.children[arg_start + 1u64], scope, mut ctx, depth + 1u64)? ?? 0i64
+    let len_opt: Option<i64> = if arg_len >= 3u64 {
+        eval_whole_i64_arg(e, c, c.children[arg_start + 2u64], scope, mut ctx, depth + 1u64)?
+    } else {
+        .None
+    }
+    .Str { v: eval_substr(text, start, len_opt) }
+}
+
+priv fn eval_missing_fast(
+    e: Engine,
+    c: CompiledLogic,
+    arg_start: u64,
+    arg_len: u64,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let miss_null: bool = ctx.config.missing_var is .ReturnNull
+    for i in 0u64..arg_len {
+        let cid: u64 = c.children[arg_start + i]
+        if cid < c.fast_nodes.len() {
+            match c.fast_nodes[cid] {
+                .LitStr { node_id, dot_pos, dot_kind } => {
+                    fast_enter(mut ctx, depth + 1u64)?
+                    let path: view str = lit_str_view(c, node_id)
+                    if !has_hinted_path_scope(scope, path, dot_pos, dot_kind) {
+                        ctx.check_output(out.len() + 1u64)?
+                        out.push(.Str { value: path.to_owned() })
+                    }
+                    continue
+                },
+                _ => (),
+            }
+        }
+        // Zero-copy fast path for literal list / var list!
+        match try_borrow_node(c, cid, scope, miss_null) {
+            .Some(.HitView { v }) => {
+                fast_enter(mut ctx, depth + 1u64)?
+                match v {
+                    .Str { value: path } => {
+                        if !has_dotted_path_scope(scope, path) {
+                            ctx.check_output(out.len() + 1u64)?
+                            out.push(.Str { value: path.clone() })
+                        }
+                    },
+                    .List { items } => {
+                        ctx.charge(items.len())?
+                        for j in 0u64..items.len() {
+                            match items.get(j) {
+                                .Str { value: path } => {
+                                    if !has_dotted_path_scope(scope, path) {
+                                        ctx.check_output(out.len() + 1u64)?
+                                        out.push(.Str { value: path.clone() })
+                                    }
+                                },
+                                _ => (),
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            },
+            .Some(.Miss) | .Some(.HitReduceObj) => {
+                fast_enter(mut ctx, depth + 1u64)?
+            },
+            .Some(.HitOwned { v: ov }) => {
+                fast_enter(mut ctx, depth + 1u64)?
+                match ov {
+                    .Str { v: path } => {
+                        if !has_dotted_path_scope(scope, path) {
+                            ctx.check_output(out.len() + 1u64)?
+                            out.push(.Str { value: path.clone() })
+                        }
+                    },
+                    .List { items } => {
+                        ctx.charge(items.len())?
+                        for j in 0u64..items.len() {
+                            match items.get(j) {
+                                .Str { value: path } => {
+                                    if !has_dotted_path_scope(scope, path) {
+                                        ctx.check_output(out.len() + 1u64)?
+                                        out.push(.Str { value: path.clone() })
+                                    }
+                                },
+                                _ => (),
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            },
+            .None => {
+                let av: OwnedVal = eval_owned(e, c, cid, scope, mut ctx, depth + 1u64)?
+                match av {
+                    .Str { v: path } => {
+                        if !has_dotted_path_scope(scope, path) {
+                            ctx.check_output(out.len() + 1u64)?
+                            out.push(.Str { value: path.clone() })
+                        }
+                    },
+                    .List { items } => {
+                        ctx.charge(items.len())?
+                        for j in 0u64..items.len() {
+                            match items.get(j) {
+                                .Str { value: path } => {
+                                    if !has_dotted_path_scope(scope, path) {
+                                        ctx.check_output(out.len() + 1u64)?
+                                        out.push(.Str { value: path.clone() })
+                                    }
+                                },
+                                _ => (),
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            },
+        }
+    }
+    .List { items: out }
+}
+
+priv fn eval_missing_some_fast(
+    e: Engine,
+    c: CompiledLogic,
+    min_id: u64,
+    keys_id: u64,
+    hint_start: u64,
+    hint_len: u64,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    let min_num: NumVal = eval_num_strict(e, c, min_id, scope, mut ctx, depth + 1u64)?
+    let min_req: u64 = match min_num {
+        .Int { v: iv } => if iv <= 0i64 { 0u64 } else { iv.to_u64() },
+        .Float { v: fv } => {
+            let ceiled: f64 = std.f64.ceil(fv)
+            if ceiled <= 0.0f64 { 0u64 } else { ceiled.to_u64() }
+        },
+        .NotNum => 1u64,
+    }
+    // Evaluate / borrow keys arg (must still charge keys_id even if min_req == 0!)
+    let miss_null: bool = ctx.config.missing_var is .ReturnNull
+    match try_borrow_node(c, keys_id, scope, miss_null) {
+        .Some(.HitView { v }) => {
+            fast_enter(mut ctx, depth + 1u64)?
+            if min_req == 0u64 {
+                return .List { items: std.buf.new<std.json.Value>() }
+            }
+            return match v {
+                .List { items } => {
+                    if hint_len == items.len() && hint_start + hint_len <= c.dot_hints.len() {
+                        eval_missing_some_items_hinted(c, items, hint_start, min_req, scope, mut ctx)?
+                    } else {
+                        eval_missing_some_items(items, min_req, scope, mut ctx)?
+                    }
+                },
+                _ => .List { items: std.buf.new<std.json.Value>() },
+            }
+        },
+        .Some(.Miss) | .Some(.HitReduceObj) => {
+            fast_enter(mut ctx, depth + 1u64)?
+            return .List { items: std.buf.new<std.json.Value>() }
+        },
+        .Some(.HitOwned { v: ov }) => {
+            fast_enter(mut ctx, depth + 1u64)?
+            if min_req == 0u64 {
+                return .List { items: std.buf.new<std.json.Value>() }
+            }
+            return match ov {
+                .List { items } => eval_missing_some_items(items, min_req, scope, mut ctx)?,
+                _ => .List { items: std.buf.new<std.json.Value>() },
+            }
+        },
+        .None => (),
+    }
+    let keys_ov: OwnedVal = eval_owned(e, c, keys_id, scope, mut ctx, depth + 1u64)?
+    if min_req == 0u64 {
+        return .List { items: std.buf.new<std.json.Value>() }
+    }
+    match keys_ov {
+        .List { items } => eval_missing_some_items(items, min_req, scope, mut ctx)?,
+        _ => .List { items: std.buf.new<std.json.Value>() },
+    }
+}
+
+priv fn eval_missing_some_items_hinted(
+    c: CompiledLogic,
+    items: buf<std.json.Value>,
+    hint_start: u64,
+    min_req: u64,
+    scope: Scope,
+    mut ctx: EvalContext,
+) -> OwnedVal fails { LogicError } {
+    let n: u64 = items.len()
+    ctx.charge(n)?
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let present: u64 = 0u64
+    for i in 0u64..n {
+        match items.get(i) {
+            .Str { value: path } => {
+                let h: DotHint = c.dot_hints[hint_start + i]
+                if has_hinted_path_scope(scope, path, h.dot_pos, h.kind) {
+                    present = present + 1u64
+                    if present >= min_req {
+                        return .List { items: std.buf.new<std.json.Value>() }
+                    }
+                } else {
+                    ctx.check_output(out.len() + 1u64)?
+                    out.push(.Str { value: path.clone() })
+                }
+            },
+            _ => (),
+        }
+    }
+    if present >= min_req {
+        .List { items: std.buf.new<std.json.Value>() }
+    } else {
+        .List { items: out }
+    }
+}
+
+priv fn eval_missing_some_items(
+    items: buf<std.json.Value>,
+    min_req: u64,
+    scope: Scope,
+    mut ctx: EvalContext,
+) -> OwnedVal fails { LogicError } {
+    let n: u64 = items.len()
+    ctx.charge(n)?
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let present: u64 = 0u64
+    for i in 0u64..n {
+        match items.get(i) {
+            .Str { value: path } => {
+                if has_dotted_path_scope(scope, path) {
+                    present = present + 1u64
+                    if present >= min_req {
+                        return .List { items: std.buf.new<std.json.Value>() }
+                    }
+                } else {
+                    ctx.check_output(out.len() + 1u64)?
+                    out.push(.Str { value: path.clone() })
+                }
+            },
+            _ => (),
+        }
+    }
+    if present >= min_req {
+        .List { items: std.buf.new<std.json.Value>() }
+    } else {
+        .List { items: out }
+    }
+}
+
+// --- General Fallback Dispatcher (ArrayExpr, ObjectExpr, Custom, Variadic Ops, Dynamic Var/Val, etc.) ---
+
+priv fn eval_fallback_owned(
+    e: Engine,
+    c: CompiledLogic,
+    node_id: u64,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    match c.nodes[node_id] {
+        .Literal { value } => json_view_to_owned(value),
+        .ArrayExpr { start, len } => {
+            ctx.check_output(len)?
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            out.reserve(len)
+            for i in 0u64..len {
+                let v: OwnedVal = eval_owned(e, c, c.children[start + i], scope, mut ctx, depth + 1u64)?
+                out.push(owned_to_json(move v))
+            }
+            .List { items: out }
+        },
+        .ObjectExpr { key_start, child_start, len } => {
+            ctx.check_output(len)?
+            let ob: std.json.ObjectBuilder = std.json.object()
+            for i in 0u64..len {
+                let k: str = c.obj_keys[key_start + i].clone()
+                let v: OwnedVal = eval_owned(e, c, c.children[child_start + i], scope, mut ctx, depth + 1u64)?
+                ob.push(k, owned_to_json(move v))
+            }
+            .Obj { v: std.buf.one<std.json.Value>(ob.finish()) }
+        },
+        .VarLit { .. } => eval_vargen_owned(e, c, node_id, scope, mut ctx, depth)?,
+        .Custom { name, arg_start, arg_len } => {
+            let args: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(arg_len)
+            for i in 0u64..arg_len {
+                let v: OwnedVal = eval_owned(e, c, c.children[arg_start + i], scope, mut ctx, depth + 1u64)?
+                args.push(owned_to_json(move v))
+            }
+            let scope_data: std.json.Value = scope_to_json_owned(scope)
+            match e.lookup_op(name) {
+                .Some(handler) => {
+                    let res: Result<std.json.Value, LogicError> = handler(args, scope_data)
+                    match res {
+                        .Ok(v) => json_view_to_owned(v),
+                        .Err(err) => fail err.clone(),
+                    }
+                },
+                .None => fail LogicError.UnknownOperator { name: name.clone() },
+            }
+        },
+        .Op { op, arg_start, arg_len, single_literal_array } => {
+            eval_fallback_op(e, c, op, arg_start, arg_len, single_literal_array, scope, mut ctx, depth)?
+        },
+    }
+}
+
+priv fn eval_fallback_op(
+    e: Engine,
+    c: CompiledLogic,
+    op: OpKind,
+    arg_start: u64,
+    arg_len: u64,
+    single_literal_array: bool,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    match op {
+        .Coalesce => {
+            for i in 0u64..arg_len {
+                let v: OwnedVal = eval_owned(e, c, c.children[arg_start + i], scope, mut ctx, depth + 1u64)?
+                if !(v is .Null) {
+                    return v
+                }
+            }
+            .Null
+        },
+        .Not => {
+            if arg_len == 0u64 { return .Bool { v: true } }
+            let tv: bool = eval_bool(e, c, c.children[arg_start], scope, mut ctx, depth + 1u64)?
+            .Bool { v: !tv }
+        },
+        .BoolCast => {
+            if arg_len == 0u64 { return .Bool { v: false } }
+            let tv: bool = eval_bool(e, c, c.children[arg_start], scope, mut ctx, depth + 1u64)?
+            .Bool { v: tv }
+        },
+        .Eq | .StrictEq => {
+            let strict: bool = op is .StrictEq
+            if arg_len < 2u64 {
+                fail LogicError.InvalidArguments { op: op.name(), message: "expected at least 2 arguments" }
+            }
+            let first: OwnedVal = eval_owned(e, c, c.children[arg_start], scope, mut ctx, depth + 1u64)?
+            for i in 1u64..arg_len {
+                let cur: OwnedVal = eval_owned(e, c, c.children[arg_start + i], scope, mut ctx, depth + 1u64)?
+                let eq: bool = if strict {
+                    owned_strict_eq(first, cur, ctx.limits.max_depth)?
+                } else {
+                    owned_loose_eq(first, cur, ctx.config, ctx.limits.max_depth)?
+                }
+                if !eq {
+                    return .Bool { v: false }
+                }
+            }
+            .Bool { v: true }
+        },
+        .Ne | .StrictNe => {
+            let strict: bool = op is .StrictNe
+            if arg_len < 2u64 {
+                fail LogicError.InvalidArguments { op: op.name(), message: "expected at least 2 arguments" }
+            }
+            let a: OwnedVal = eval_owned(e, c, c.children[arg_start], scope, mut ctx, depth + 1u64)?
+            let b: OwnedVal = eval_owned(e, c, c.children[arg_start + 1u64], scope, mut ctx, depth + 1u64)?
+            let eq: bool = if strict {
+                owned_strict_eq(a, b, ctx.limits.max_depth)?
+            } else {
+                owned_loose_eq(a, b, ctx.config, ctx.limits.max_depth)?
+            }
+            .Bool { v: !eq }
+        },
+        .Gt | .Ge | .Lt | .Le => {
+            if arg_len < 2u64 {
+                fail LogicError.InvalidArguments { op: op.name(), message: "expected at least 2 arguments" }
+            }
+            let prev: OwnedVal = eval_owned(e, c, c.children[arg_start], scope, mut ctx, depth + 1u64)?
+            for i in 1u64..arg_len {
+                let cur: OwnedVal = eval_owned(e, c, c.children[arg_start + i], scope, mut ctx, depth + 1u64)?
+                if !owned_compare_ordered(prev, cur, op, ctx.config)? {
+                    return .Bool { v: false }
+                }
+                prev = move cur
+            }
+            .Bool { v: true }
+        },
+        .Add => eval_add_variadic(e, c, arg_start, arg_len, single_literal_array, scope, mut ctx, depth)?,
+        .Mul => eval_mul_variadic(e, c, arg_start, arg_len, single_literal_array, scope, mut ctx, depth)?,
+        .Sub => eval_sub_variadic(e, c, arg_start, arg_len, single_literal_array, scope, mut ctx, depth)?,
+        .Div => eval_div_mod_variadic(e, c, false, arg_start, arg_len, single_literal_array, scope, mut ctx, depth)?,
+        .Mod => eval_div_mod_variadic(e, c, true, arg_start, arg_len, single_literal_array, scope, mut ctx, depth)?,
+        .Min => eval_extremum_variadic(e, c, false, arg_start, arg_len, single_literal_array, scope, mut ctx, depth)?,
+        .Max => eval_extremum_variadic(e, c, true, arg_start, arg_len, single_literal_array, scope, mut ctx, depth)?,
+        .Merge => eval_merge_fast(e, c, arg_start, arg_len, scope, mut ctx, depth)?,
+        .In => {
+            if arg_len < 2u64 {
+                fail LogicError.InvalidArguments { op: "in", message: "expected 2 arguments" }
+            }
+            .Bool { v: eval_in2(e, c, c.children[arg_start], c.children[arg_start + 1u64], scope, mut ctx, depth)? }
+        },
+        .Exists => .Bool { v: eval_exists_fast(e, c, arg_start, arg_len, scope, mut ctx, depth)? },
+        .Var => eval_dynamic_var_fast(e, c, arg_start, arg_len, scope, mut ctx, depth)?,
+        .Val => eval_dynamic_val_fast(e, c, arg_start, arg_len, scope, mut ctx, depth)?,
+        .Missing => eval_missing_fast(e, c, arg_start, arg_len, scope, mut ctx, depth)?,
+        .MissingSome => {
+            if arg_len < 2u64 {
+                fail LogicError.InvalidArguments { op: "missing_some", message: "expected 2 arguments" }
+            }
+            eval_missing_some_fast(e, c, c.children[arg_start], c.children[arg_start + 1u64], 0u64, 0u64, scope, mut ctx, depth)?
+        },
+        .Map | .Filter | .Reduce | .All | .None | .Some => {
+            fail LogicError.InvalidArguments { op: op.name(), message: "expected 2 arguments" }
+        },
+        .Log => {
+            let v: OwnedVal = if arg_len == 0u64 {
+                .Null
+            } else {
+                eval_owned(e, c, c.children[arg_start], scope, mut ctx, depth + 1u64)?
+            }
+            ctx.push_log(owned_to_json_cloned(v))?
+            v
+        },
+        .Type => {
+            if arg_len == 0u64 {
+                return .Str { v: "null" }
+            }
+            let a0: u64 = c.children[arg_start]
+            let miss_null: bool = ctx.config.missing_var is .ReturnNull
+            match try_borrow_node(c, a0, scope, miss_null) {
+                .Some(.HitView { v }) => { fast_enter(mut ctx, depth + 1u64)?; return .Str { v: value_type_name(v) } },
+                .Some(.Miss) => { fast_enter(mut ctx, depth + 1u64)?; return .Str { v: "null" } },
+                .Some(.HitReduceObj) => { fast_enter(mut ctx, depth + 1u64)?; return .Str { v: "object" } },
+                .Some(.HitOwned { v }) => { fast_enter(mut ctx, depth + 1u64)?; return .Str { v: owned_type_name(v) } },
+                .None => (),
+            }
+            let v: OwnedVal = eval_owned(e, c, a0, scope, mut ctx, depth + 1u64)?
+            .Str { v: owned_type_name(v) }
+        },
+        _ => .Null,
+    }
+}
+
+priv fn owned_type_name(ov: OwnedVal) -> str {
+    match ov {
+        .Null => "null",
+        .Bool { .. } => "boolean",
+        .Int { .. } | .Float { .. } => "number",
+        .Str { .. } => "string",
+        .List { .. } => "array",
+        .Obj { v } => value_type_name(v.get(0u64)),
+    }
+}
+
+priv fn num_add_step(mut acc: NumVal, nv: NumVal, config: EvalConfig) -> bool fails { LogicError } {
+    if nv is .NotNum {
+        return match config.nan_handling {
+            .ThrowError => fail LogicError.NaN { op: "+" },
+            .IgnoreValue | .CoerceToZero => false,
+            .ReturnNull => true,
+        }
+    }
+    acc = match (acc, nv) {
+        (.Int { v: x }, .Int { v: y }) => fast_add_i64(x, y),
+        (.Int { v: x }, .Float { v: fy }) => .Float { v: x.to_f64() + fy },
+        (.Float { v: fx }, .Int { v: y }) => .Float { v: fx + y.to_f64() },
+        (.Float { v: fx }, .Float { v: fy }) => .Float { v: fx + fy },
+        _ => acc,
+    }
+    false
+}
+
+priv fn num_mul_step(mut acc: NumVal, nv: NumVal, config: EvalConfig) -> bool fails { LogicError } {
+    if nv is .NotNum {
+        return match config.nan_handling {
+            .ThrowError => fail LogicError.NaN { op: "*" },
+            .IgnoreValue => false,
+            .CoerceToZero => { acc = .Int { v: 0i64 }; false },
+            .ReturnNull => true,
+        }
+    }
+    acc = match (acc, nv) {
+        (.Int { v: x }, .Int { v: y }) => fast_mul_i64(x, y),
+        (.Int { v: x }, .Float { v: fy }) => .Float { v: x.to_f64() * fy },
+        (.Float { v: fx }, .Int { v: y }) => .Float { v: fx * y.to_f64() },
+        (.Float { v: fx }, .Float { v: fy }) => .Float { v: fx * fy },
+        _ => acc,
+    }
+    false
+}
+
+priv fn num_sub_step(mut acc: NumVal, nv: NumVal, config: EvalConfig) -> bool fails { LogicError } {
+    if nv is .NotNum {
+        return match config.nan_handling {
+            .ThrowError => fail LogicError.NaN { op: "-" },
+            .IgnoreValue | .CoerceToZero => false,
+            .ReturnNull => true,
+        }
+    }
+    acc = match (acc, nv) {
+        (.Int { v: x }, .Int { v: y }) => fast_sub_i64(x, y),
+        (.Int { v: x }, .Float { v: fy }) => .Float { v: x.to_f64() - fy },
+        (.Float { v: fx }, .Int { v: y }) => .Float { v: fx - y.to_f64() },
+        (.Float { v: fx }, .Float { v: fy }) => .Float { v: fx - fy },
+        _ => acc,
+    }
+    false
+}
+
+priv fn eval_add_variadic(
+    e: Engine,
+    c: CompiledLogic,
+    arg_start: u64,
+    arg_len: u64,
+    single_literal_array: bool,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    if arg_len == 0u64 {
+        return .Int { v: 0i64 }
+    }
+    if arg_len == 1u64 {
+        if single_literal_array {
+            return match ctx.config.nan_handling {
+                .ThrowError => fail LogicError.NaN { op: "+" },
+                .IgnoreValue | .CoerceToZero => .Int { v: 0i64 },
+                .ReturnNull => .Null,
+            }
+        }
+        let v: OwnedVal = eval_owned(e, c, c.children[arg_start], scope, mut ctx, depth + 1u64)?
+        match v {
+            .List { items } => {
+                ctx.charge(items.len())?
+                let acc: NumVal = .Int { v: 0i64 }
+                for i in 0u64..items.len() {
+                    if num_add_step(mut acc, coerce_json_to_num(items.get(i)), ctx.config)? {
+                        return .Null
+                    }
+                }
+                return num_to_owned(acc)
+            },
+            _ => {
+                let nv: NumVal = owned_to_num_coerce(v)
+                if nv is .NotNum {
+                    return match ctx.config.nan_handling {
+                        .ThrowError => fail LogicError.NaN { op: "+" },
+                        .IgnoreValue | .CoerceToZero => .Int { v: 0i64 },
+                        .ReturnNull => .Null,
+                    }
+                }
+                return num_to_owned(nv)
+            },
+        }
+    }
+    let acc: NumVal = .Int { v: 0i64 }
+    for i in 0u64..arg_len {
+        let nv: NumVal = eval_num_coerce(e, c, c.children[arg_start + i], scope, mut ctx, depth + 1u64)?
+        if num_add_step(mut acc, nv, ctx.config)? {
+            return .Null
+        }
+    }
+    num_to_owned(acc)
+}
+
+priv fn eval_mul_variadic(
+    e: Engine,
+    c: CompiledLogic,
+    arg_start: u64,
+    arg_len: u64,
+    single_literal_array: bool,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    if arg_len == 0u64 {
+        return .Int { v: 1i64 }
+    }
+    if arg_len == 1u64 {
+        if single_literal_array {
+            return match ctx.config.nan_handling {
+                .ThrowError => fail LogicError.NaN { op: "*" },
+                .IgnoreValue => .Int { v: 1i64 },
+                .CoerceToZero => .Int { v: 0i64 },
+                .ReturnNull => .Null,
+            }
+        }
+        let v: OwnedVal = eval_owned(e, c, c.children[arg_start], scope, mut ctx, depth + 1u64)?
+        match v {
+            .List { items } => {
+                ctx.charge(items.len())?
+                let acc: NumVal = .Int { v: 1i64 }
+                for i in 0u64..items.len() {
+                    if num_mul_step(mut acc, coerce_json_to_num(items.get(i)), ctx.config)? {
+                        return .Null
+                    }
+                }
+                return num_to_owned(acc)
+            },
+            _ => {
+                let nv: NumVal = owned_to_num_coerce(v)
+                if nv is .NotNum {
+                    return match ctx.config.nan_handling {
+                        .ThrowError => fail LogicError.NaN { op: "*" },
+                        .IgnoreValue => .Int { v: 1i64 },
+                        .CoerceToZero => .Int { v: 0i64 },
+                        .ReturnNull => .Null,
+                    }
+                }
+                return num_to_owned(nv)
+            },
+        }
+    }
+    let acc: NumVal = .Int { v: 1i64 }
+    for i in 0u64..arg_len {
+        let nv: NumVal = eval_num_coerce(e, c, c.children[arg_start + i], scope, mut ctx, depth + 1u64)?
+        if num_mul_step(mut acc, nv, ctx.config)? {
+            return .Null
+        }
+    }
+    num_to_owned(acc)
+}
+
+priv fn eval_sub_variadic(
+    e: Engine,
+    c: CompiledLogic,
+    arg_start: u64,
+    arg_len: u64,
+    single_literal_array: bool,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    if arg_len == 0u64 {
+        fail LogicError.InvalidArguments { op: "-", message: "expected at least 1 argument" }
+    }
+    if arg_len == 1u64 {
+        if single_literal_array {
+            return match ctx.config.nan_handling {
+                .ThrowError => fail LogicError.NaN { op: "-" },
+                .IgnoreValue | .CoerceToZero => .Int { v: 0i64 },
+                .ReturnNull => .Null,
+            }
+        }
+        let v: OwnedVal = eval_owned(e, c, c.children[arg_start], scope, mut ctx, depth + 1u64)?
+        match v {
+            .List { items } => {
+                ctx.charge(items.len())?
+                if items.len() == 0u64 {
+                    fail LogicError.InvalidArguments { op: "-", message: "empty array" }
+                }
+                let f0: NumVal = coerce_json_to_num(items.get(0u64))
+                let acc: NumVal = if f0 is .NotNum {
+                    match ctx.config.nan_handling {
+                        .ThrowError => fail LogicError.NaN { op: "-" },
+                        .IgnoreValue | .CoerceToZero => .Int { v: 0i64 },
+                        .ReturnNull => return .Null,
+                    }
+                } else {
+                    f0
+                }
+                for i in 1u64..items.len() {
+                    if num_sub_step(mut acc, coerce_json_to_num(items.get(i)), ctx.config)? {
+                        return .Null
+                    }
+                }
+                return num_to_owned(acc)
+            },
+            _ => {
+                return match owned_to_num_coerce(v) {
+                    .Int { v: iv } => {
+                        if iv == std.i64.MIN {
+                            .Float { v: 0.0f64 - iv.to_f64() }
+                        } else {
+                            .Int { v: 0i64 - iv }
+                        }
+                    },
+                    .Float { v: fv } => .Float { v: 0.0f64 - fv },
+                    .NotNum => match ctx.config.nan_handling {
+                        .ThrowError => fail LogicError.NaN { op: "-" },
+                        .IgnoreValue | .CoerceToZero => .Int { v: 0i64 },
+                        .ReturnNull => .Null,
+                    },
+                }
+            },
+        }
+    }
+    let f0: NumVal = eval_num_coerce(e, c, c.children[arg_start], scope, mut ctx, depth + 1u64)?
+    let acc: NumVal = if f0 is .NotNum {
+        match ctx.config.nan_handling {
+            .ThrowError => fail LogicError.NaN { op: "-" },
+            .IgnoreValue | .CoerceToZero => .Int { v: 0i64 },
+            .ReturnNull => return .Null,
+        }
+    } else {
+        f0
+    }
+    for i in 1u64..arg_len {
+        let nv: NumVal = eval_num_coerce(e, c, c.children[arg_start + i], scope, mut ctx, depth + 1u64)?
+        if num_sub_step(mut acc, nv, ctx.config)? {
+            return .Null
+        }
+    }
+    num_to_owned(acc)
+}
+
+priv fn eval_div_mod_variadic(
+    e: Engine,
+    c: CompiledLogic,
+    is_mod: bool,
+    arg_start: u64,
+    arg_len: u64,
+    single_literal_array: bool,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    let op_name: str = if is_mod { "%" } else { "/" }
+    if arg_len == 0u64 {
+        fail LogicError.InvalidArguments { op: op_name, message: "expected at least 1 argument" }
+    }
+    if arg_len == 1u64 {
+        if single_literal_array {
+            fail LogicError.InvalidArguments { op: op_name, message: "unexpected literal array" }
+        }
+        let v: OwnedVal = eval_owned(e, c, c.children[arg_start], scope, mut ctx, depth + 1u64)?
+        match v {
+            .List { items } => {
+                ctx.charge(items.len())?
+                if items.len() == 0u64 || (is_mod && items.len() < 2u64) {
+                    fail LogicError.InvalidArguments { op: op_name, message: "insufficient elements" }
+                }
+                let acc: OwnedVal = json_view_to_owned(items.get(0u64))
+                for i in 1u64..items.len() {
+                    let next: OwnedVal = div_mod_nums(owned_to_num_coerce(acc), coerce_json_to_num(items.get(i)), is_mod, ctx.config)?
+                    acc = move next
+                }
+                return acc
+            },
+            _ => {
+                if is_mod {
+                    fail LogicError.InvalidArguments { op: "%", message: "expected at least 2 arguments" }
+                }
+                return div_mod_nums(.Int { v: 1i64 }, owned_to_num_coerce(v), false, ctx.config)?
+            },
+        }
+    }
+    let acc: OwnedVal = eval_owned(e, c, c.children[arg_start], scope, mut ctx, depth + 1u64)?
+    for i in 1u64..arg_len {
+        let cur: NumVal = eval_num_coerce(e, c, c.children[arg_start + i], scope, mut ctx, depth + 1u64)?
+        let next: OwnedVal = div_mod_nums(owned_to_num_coerce(acc), cur, is_mod, ctx.config)?
+        acc = move next
+    }
+    acc
+}
+
+priv fn eval_extremum_variadic(
+    e: Engine,
+    c: CompiledLogic,
+    is_max: bool,
+    arg_start: u64,
+    arg_len: u64,
+    single_literal_array: bool,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    let op_name: str = if is_max { "max" } else { "min" }
+    if arg_len == 0u64 {
+        fail LogicError.InvalidArguments { op: op_name, message: "expected at least 1 argument" }
+    }
+    let cmp_op: OpKind = if is_max { .Gt } else { .Lt }
+    if arg_len == 1u64 {
+        if single_literal_array {
+            fail LogicError.InvalidArguments { op: op_name, message: "single literal array argument is not allowed" }
+        }
+        let v: OwnedVal = eval_owned(e, c, c.children[arg_start], scope, mut ctx, depth + 1u64)?
+        match v {
+            .Int { .. } | .Float { .. } => return v,
+            .List { items } => {
+                ctx.charge(items.len())?
+                if items.len() == 0u64 {
+                    fail LogicError.InvalidArguments { op: op_name, message: "empty array" }
+                }
+                let best: NumVal = json_view_to_num_strict(items.get(0u64))
+                if best is .NotNum {
+                    fail LogicError.InvalidArguments { op: op_name, message: "expected numeric elements" }
+                }
+                for i in 1u64..items.len() {
+                    let cand: NumVal = json_view_to_num_strict(items.get(i))
+                    if cand is .NotNum {
+                        fail LogicError.InvalidArguments { op: op_name, message: "expected numeric elements" }
+                    }
+                    if eval_ord_num(cand, best, cmp_op) {
+                        best = cand
+                    }
+                }
+                return num_to_owned(best)
+            },
+            _ => fail LogicError.InvalidArguments { op: op_name, message: "expected number or array of numbers" },
+        }
+    }
+    let best: NumVal = eval_num_strict(e, c, c.children[arg_start], scope, mut ctx, depth + 1u64)?
+    if best is .NotNum {
+        fail LogicError.InvalidArguments { op: op_name, message: "expected numeric arguments" }
+    }
+    for i in 1u64..arg_len {
+        let cand: NumVal = eval_num_strict(e, c, c.children[arg_start + i], scope, mut ctx, depth + 1u64)?
+        if cand is .NotNum {
+            fail LogicError.InvalidArguments { op: op_name, message: "expected numeric arguments" }
+        }
+        if eval_ord_num(cand, best, cmp_op) {
+            best = cand
+        }
+    }
+    num_to_owned(best)
+}
+
+priv fn eval_merge_fast(
+    e: Engine,
+    c: CompiledLogic,
+    arg_start: u64,
+    arg_len: u64,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let miss_null: bool = ctx.config.missing_var is .ReturnNull
+    for i in 0u64..arg_len {
+        let cid: u64 = c.children[arg_start + i]
+        match try_borrow_node(c, cid, scope, miss_null) {
+            .Some(.HitView { v }) => {
+                fast_enter(mut ctx, depth + 1u64)?
+                match v {
+                    .Null => (),
+                    .List { items } => {
+                        ctx.charge(items.len())?
+                        for j in 0u64..items.len() {
+                            if !items.get(j).is_null() {
+                                ctx.check_output(out.len() + 1u64)?
+                                out.push(items.get(j).clone())
+                            }
+                        }
+                    },
+                    _ => {
+                        ctx.check_output(out.len() + 1u64)?
+                        out.push(v.to_owned())
+                    },
+                }
+            },
+            .Some(.Miss) => {
+                fast_enter(mut ctx, depth + 1u64)?
+            },
+            .Some(.HitReduceObj) => {
+                fast_enter(mut ctx, depth + 1u64)?
+                ctx.check_output(out.len() + 1u64)?
+                out.push(scope_to_json_owned(scope))
+            },
+            .Some(.HitOwned { v: ov }) => {
+                fast_enter(mut ctx, depth + 1u64)?
+                match ov {
+                    .Null => (),
+                    .List { items } => {
+                        ctx.charge(items.len())?
+                        for j in 0u64..items.len() {
+                            if !items.get(j).is_null() {
+                                ctx.check_output(out.len() + 1u64)?
+                                out.push(items.get(j).clone())
+                            }
+                        }
+                    },
+                    _ => {
+                        ctx.check_output(out.len() + 1u64)?
+                        out.push(owned_to_json_cloned(ov))
+                    },
+                }
+            },
+            .None => {
+                let av: OwnedVal = eval_owned(e, c, cid, scope, mut ctx, depth + 1u64)?
+                match move av {
+                    .Null => (),
+                    .List { items } => {
+                        ctx.charge(items.len())?
+                        for j in 0u64..items.len() {
+                            if !items.get(j).is_null() {
+                                ctx.check_output(out.len() + 1u64)?
+                                out.push(items.get(j).clone())
+                            }
+                        }
+                    },
+                    other => {
+                        ctx.check_output(out.len() + 1u64)?
+                        out.push(owned_to_json(move other))
+                    },
+                }
+            },
+        }
+    }
+    .List { items: out }
+}
+
+priv fn eval_exists_fast(
+    e: Engine,
+    c: CompiledLogic,
+    arg_start: u64,
+    arg_len: u64,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> bool fails { LogicError } {
+    if arg_len == 0u64 {
+        return false
+    }
+    let first: OwnedVal = eval_owned(e, c, c.children[arg_start], scope, mut ctx, depth + 1u64)?
+    if arg_len == 1u64 {
+        return match first {
+            .Str { v: key } => exists_single_key_scope(scope, key),
+            .List { items } => {
+                if items.len() == 0u64 { return false }
+                exists_list_keys_scope(scope, items)
+            },
+            _ => false,
+        }
+    }
+    let k0: str = match move first {
+        .Str { v } => v,
+        _ => return false,
+    }
+    let cur_opt: Option<std.json.Value> = step_obj_only_scope_owned(scope, k0)
+    let cur: std.json.Value = match move cur_opt {
+        .Some(v) => v,
+        .None => return false,
+    }
+    for i in 1u64..arg_len {
+        let av: OwnedVal = eval_owned(e, c, c.children[arg_start + i], scope, mut ctx, depth + 1u64)?
+        match av {
+            .Str { v: k } => match cur {
+                .Object { .. } => match cur.get_view(k) {
+                    .Some(nv) => cur = nv.to_owned(),
+                    .None => return false,
+                },
+                _ => return false,
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn exists_single_key_scope(scope: Scope, key: str) -> bool {
+    match scope {
+        .Root { val } => match val { .Object { .. } => val.get_view(key).is_some(), _ => false },
+        .Data { val, .. } => match val { .Object { .. } => val.get_view(key).is_some(), _ => false },
+        .Reduce { .. } => key == "current" || key == "accumulator",
+    }
+}
+
+priv fn exists_list_keys_scope(scope: Scope, items: buf<std.json.Value>) -> bool {
+    let k0: str = match items.get(0u64) {
+        .Str { value } => value.clone(),
+        _ => return false,
+    }
+    match scope {
+        .Root { val } => exists_chain_view(val, items),
+        .Data { val, .. } => exists_chain_view(val, items),
+        .Reduce { current, acc, .. } => {
+            if items.len() == 1u64 {
+                return k0 == "current" || k0 == "accumulator"
+            }
+            if k0 == "current" {
+                let cur: view std.json.Value = current
+                for i in 1u64..items.len() {
+                    match items.get(i) {
+                        .Str { value: k } => match cur {
+                            .Object { .. } => match cur.get_view(k) {
+                                .Some(next) => cur = next,
+                                .None => return false,
+                            },
+                            _ => return false,
+                        },
+                        _ => return false,
+                    }
+                }
+                return true
+            }
+            if k0 == "accumulator" {
+                return match acc {
+                    .Obj { v } => {
+                        let cur: view std.json.Value = v.get(0u64)
+                        for i in 1u64..items.len() {
+                            match items.get(i) {
+                                .Str { value: k } => match cur {
+                                    .Object { .. } => match cur.get_view(k) {
+                                        .Some(next) => cur = next,
+                                        .None => return false,
+                                    },
+                                    _ => return false,
+                                },
+                                _ => return false,
+                            }
+                        }
+                        true
+                    },
+                    _ => false,
+                }
+            }
+            false
+        },
+    }
+}
+
+priv fn exists_chain_view(start: std.json.Value, items: buf<std.json.Value>) -> bool {
+    let cur: view std.json.Value = start
+    for i in 0u64..items.len() {
+        match items.get(i) {
+            .Str { value: k } => match cur {
+                .Object { .. } => match cur.get_view(k) {
+                    .Some(next) => cur = next,
+                    .None => return false,
+                },
+                _ => return false,
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn step_obj_only_scope_owned(scope: Scope, key: str) -> Option<std.json.Value> {
+    match scope {
+        .Root { val } => match val {
+            .Object { .. } => match val.get_view(key) { .Some(v) => .Some(v.to_owned()), .None => .None },
+            _ => .None,
+        },
+        .Data { val, .. } => match val {
+            .Object { .. } => match val.get_view(key) { .Some(v) => .Some(v.to_owned()), .None => .None },
+            _ => .None,
+        },
+        .Reduce { current, acc, .. } => {
+            if key == "current" { return .Some(current.to_owned()) }
+            if key == "accumulator" { return .Some(owned_to_json_cloned(acc)) }
+            .None
+        },
+    }
+}
+
+priv fn resolve_dynamic_miss(
+    e: Engine,
+    c: CompiledLogic,
+    default_node: Option<u64>,
+    path_label: str,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    match default_node {
+        .Some(def_id) => eval_owned(e, c, def_id, scope, mut ctx, depth + 1u64)?,
+        .None => match ctx.config.missing_var {
+            .ReturnNull => .Null,
+            .Error => fail LogicError.VariableNotFound { path: path_label.clone() },
+        },
+    }
+}
+
+priv fn eval_dynamic_var_fast(
+    e: Engine,
+    c: CompiledLogic,
+    arg_start: u64,
+    arg_len: u64,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    if arg_len == 0u64 {
+        return scope_to_owned_val(scope)
+    }
+    let path_val: OwnedVal = eval_owned(e, c, c.children[arg_start], scope, mut ctx, depth + 1u64)?
+    let default_node: Option<u64> = if arg_len >= 2u64 { .Some(c.children[arg_start + 1u64]) } else { .None }
+    match path_val {
+        .Null => scope_to_owned_val(scope),
+        .Str { v: s } => {
+            if s.len() == 0u64 {
+                return scope_to_owned_val(scope)
+            }
+            // Computed var path prefers literal top-level key first, then dotted split
+            let direct: Option<OwnedVal> = match scope {
+                .Root { val } => match step_str_view(val, s) { .Some(v) => .Some(json_view_to_owned(v)), .None => .None },
+                .Data { val, .. } => match step_str_view(val, s) { .Some(v) => .Some(json_view_to_owned(v)), .None => .None },
+                .Reduce { .. } => .None,
+            }
+            match move direct {
+                .Some(ov) => return ov,
+                .None => (),
+            }
+            match resolve_dotted_scope_owned(scope, s) {
+                .Some(ov) => ov,
+                .None => resolve_dynamic_miss(e, c, default_node, s, scope, mut ctx, depth)?,
+            }
+        },
+        .Int { .. } | .Float { .. } => {
+            let s: str = owned_to_string(path_val)
+            match resolve_dotted_scope_owned(scope, s) {
+                .Some(ov) => ov,
+                .None => resolve_dynamic_miss(e, c, default_node, s, scope, mut ctx, depth)?,
+            }
+        },
+        .List { items } => {
+            if items.len() == 0u64 {
+                return scope_to_owned_val(scope)
+            }
+            let cur_ov: OwnedVal = scope_to_owned_val(scope)
+            let label: str = ""
+            for i in 0u64..items.len() {
+                let seg: str = value_to_string(items.get(i))
+                if i > 0u64 { label.push(".") }
+                label.push(seg)
+                let next_opt: Option<OwnedVal> = match step_str_owned_view(cur_ov, seg) {
+                    .Some(v) => .Some(json_view_to_owned(v)),
+                    .None => .None,
+                }
+                match move next_opt {
+                    .Some(nv) => cur_ov = move nv,
+                    .None => return resolve_dynamic_miss(e, c, default_node, label, scope, mut ctx, depth)?,
+                }
+            }
+            cur_ov
+        },
+        _ => resolve_dynamic_miss(e, c, default_node, owned_to_json_cloned(path_val).encode(), scope, mut ctx, depth)?,
+    }
+}
+
+priv fn eval_dynamic_val_fast(
+    e: Engine,
+    c: CompiledLogic,
+    arg_start: u64,
+    arg_len: u64,
+    scope: Scope,
+    mut ctx: EvalContext,
+    depth: u64,
+) -> OwnedVal fails { LogicError } {
+    if arg_len == 0u64 {
+        return scope_to_owned_val(scope)
+    }
+    let first: OwnedVal = eval_owned(e, c, c.children[arg_start], scope, mut ctx, depth + 1u64)?
+    if arg_len == 1u64 {
+        return match first {
+            .Null => scope_to_owned_val(scope),
+            .Str { v: s } => match resolve_dotted_scope_owned(scope, s) {
+                .Some(ov) => ov,
+                .None => resolve_dynamic_miss(e, c, .None, s, scope, mut ctx, depth)?,
+            },
+            .Int { .. } | .Float { .. } => {
+                let s: str = owned_to_string(first)
+                match resolve_dotted_scope_owned(scope, s) {
+                    .Some(ov) => ov,
+                    .None => resolve_dynamic_miss(e, c, .None, s, scope, mut ctx, depth)?,
+                }
+            },
+            .List { items } => {
+                if items.len() == 0u64 {
+                    return scope_to_owned_val(scope)
+                }
+                let cur_ov: OwnedVal = scope_to_owned_val(scope)
+                let label: str = ""
+                for i in 0u64..items.len() {
+                    let s: str = value_to_string(items.get(i))
+                    if i > 0u64 { label.push(".") }
+                    label.push(s)
+                    let next_opt: Option<OwnedVal> = match step_str_owned_view(cur_ov, s) {
+                        .Some(v) => .Some(json_view_to_owned(v)),
+                        .None => .None,
+                    }
+                    match move next_opt {
+                        .Some(nv) => cur_ov = move nv,
+                        .None => return resolve_dynamic_miss(e, c, .None, label, scope, mut ctx, depth)?,
+                    }
+                }
+                cur_ov
+            },
+            _ => resolve_dynamic_miss(e, c, .None, owned_to_json_cloned(first).encode(), scope, mut ctx, depth)?,
+        }
+    }
+    let start_arg: u64 = 0u64
+    let target_level: u64 = 0u64
+    match first {
+        .List { items } => {
+            if items.len() == 1u64 {
+                match value_number_i64(items.get(0u64)) {
+                    .Some(lv) => {
+                        if lv < 0i64 {
+                            fail LogicError.InvalidContextLevel { level: lv }
+                        }
+                        let ulv: u64 = lv.to_u64()
+                        if arg_len == 2u64 && (ulv % 2u64) == 1u64 {
+                            let second: OwnedVal = eval_owned(e, c, c.children[arg_start + 1u64], scope, mut ctx, depth + 1u64)?
+                            return match second {
+                                .Str { v: ms } => {
+                                    if ms == "index" { return resolve_meta_scope(scope, ulv, .Index) }
+                                    if ms == "key" { return resolve_meta_scope(scope, ulv, .Key) }
+                                    let climbed: view Scope = climb_scope(scope, ulv)
+                                    match resolve_dotted_scope_owned(climbed, ms) {
+                                        .Some(ov) => ov,
+                                        .None => resolve_dynamic_miss(e, c, .None, ms, scope, mut ctx, depth)?,
+                                    }
+                                },
+                                _ => {
+                                    let climbed: view Scope = climb_scope(scope, ulv)
+                                    let s: str = owned_to_string(second)
+                                    match resolve_dotted_scope_owned(climbed, s) {
+                                        .Some(ov) => ov,
+                                        .None => resolve_dynamic_miss(e, c, .None, s, scope, mut ctx, depth)?,
+                                    }
+                                },
+                            }
+                        }
+                        target_level = ulv
+                        start_arg = 1u64
+                    },
+                    .None => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    let base_scope: view Scope = climb_scope(scope, target_level)
+    let cur_ov: OwnedVal = scope_to_owned_val(base_scope)
+    let label: str = ""
+    if start_arg == 0u64 {
+        let s0: str = owned_to_string(first)
+        label.push(s0)
+        let next_opt: Option<OwnedVal> = match step_str_owned_view(cur_ov, s0) {
+            .Some(v) => .Some(json_view_to_owned(v)),
+            .None => .None,
+        }
+        match move next_opt {
+            .Some(nv) => cur_ov = move nv,
+            .None => return resolve_dynamic_miss(e, c, .None, label, scope, mut ctx, depth)?,
+        }
+        start_arg = 1u64
+    }
+    for i in start_arg..arg_len {
+        let seg_val: OwnedVal = eval_owned(e, c, c.children[arg_start + i], scope, mut ctx, depth + 1u64)?
+        let s: str = owned_to_string(seg_val)
+        if label.len() > 0u64 { label.push(".") }
+        label.push(s)
+        let next_opt: Option<OwnedVal> = match step_str_owned_view(cur_ov, s) {
+            .Some(v) => .Some(json_view_to_owned(v)),
+            .None => .None,
+        }
+        match move next_opt {
+            .Some(nv) => cur_ov = move nv,
+            .None => return resolve_dynamic_miss(e, c, .None, label, scope, mut ctx, depth)?,
+        }
+    }
+    cur_ov
+}

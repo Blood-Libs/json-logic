@@ -266,8 +266,15 @@ pub fn optimize_with_config(compiled: CompiledLogic, config: EvalConfig) -> Comp
         return compiled.clone()
     }
     let b: ArenaBuilder = ArenaBuilder.new()
-    let opt_root: u64 = opt_node(compiled, compiled.root, mut b, config, 0u64, 0u64)
+    b.nodes.reserve(compiled.nodes.len())
+    b.children.reserve(compiled.children.len())
+    b.segments.reserve(compiled.segments.len())
+    let had_dead: bool = false
+    let opt_root: u64 = opt_node(compiled, compiled.root, mut b, config, 0u64, 0u64, mut had_dead)
     let raw_opt: CompiledLogic = b.finish(opt_root)
+    if !had_dead {
+        return raw_opt
+    }
     compact_arena(raw_opt)
 }
 
@@ -353,12 +360,19 @@ priv fn builder_is_closed(b: ArenaBuilder, id: u64, bind_depth: u64, depth: u64)
 
 /// Evaluates a closed node in `b` at compile time against `null`, returning `.Some(val)` on success.
 priv fn try_fold_builder_node(b: ArenaBuilder, id: u64, config: EvalConfig) -> Option<std.json.Value> {
+    let nodes: Vec<RuleNode> = b.nodes.clone()
+    let children: Vec<u64> = b.children.clone()
+    let segments: Vec<PathSeg> = b.segments.clone()
+    let (fast_nodes, fast_flags, dot_hints): (Vec<FastNode>, u32, Vec<DotHint>) = build_fast_plan(nodes, children, segments)
     let snap: CompiledLogic = CompiledLogic {
-        nodes: b.nodes.clone(),
-        children: b.children.clone(),
-        segments: b.segments.clone(),
+        nodes,
+        children,
+        segments,
         obj_keys: b.obj_keys.clone(),
         root: id,
+        fast_nodes,
+        fast_flags,
+        dot_hints,
     }
     let engine: Engine = Engine.with_config(config, EvalLimits.default())
     let res: Result<std.json.Value, LogicError> = try engine.eval(snap, .Null)
@@ -383,6 +397,7 @@ priv fn opt_node(
     config: EvalConfig,
     bind_depth: u64,
     depth: u64,
+    mut had_dead: bool,
 ) -> u64 {
     if id >= src.nodes.len() || depth > 256u64 {
         return b.push_node(.Literal { value: .Null })
@@ -391,17 +406,16 @@ priv fn opt_node(
         .Literal { value } => b.push_node(.Literal { value: value.clone() }),
         .VarLit { seg_start, seg_len, raw_path, default_node, is_val, scope_level, meta } => {
             let new_def: Option<u64> = match default_node {
-                .Some(d) => .Some(opt_node(src, d, mut b, config, bind_depth, depth + 1u64)),
+                .Some(d) => .Some(opt_node(src, d, mut b, config, bind_depth, depth + 1u64, mut had_dead)),
                 .None => .None,
             }
-            let segs: Vec<PathSeg> = Vec.with_capacity<PathSeg>(seg_len)
+            let new_seg_start: u64 = b.segments.len()
             for i in 0u64..seg_len {
-                segs.push(src.segments[seg_start + i].clone())
+                b.segments.push(src.segments[seg_start + i].clone())
             }
-            let span: (u64, u64) = b.push_segments(move segs)
             b.push_node(.VarLit {
-                seg_start: span.0,
-                seg_len: span.1,
+                seg_start: new_seg_start,
+                seg_len,
                 raw_path: raw_path.clone(),
                 default_node: new_def,
                 is_val,
@@ -413,14 +427,16 @@ priv fn opt_node(
             let cids: Vec<u64> = Vec.with_capacity<u64>(len)
             let all_lit: bool = true
             for i in 0u64..len {
-                let nid: u64 = opt_node(src, src.children[start + i], mut b, config, bind_depth, depth + 1u64)
+                let nid: u64 = opt_node(src, src.children[start + i], mut b, config, bind_depth, depth + 1u64, mut had_dead)
                 if !(b.nodes[nid] is .Literal { .. }) {
                     all_lit = false
                 }
                 cids.push(nid)
             }
             if all_lit {
+                had_dead = true
                 let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                items.reserve(len)
                 for cid in cids {
                     match b.nodes[cid] {
                         .Literal { value } => items.push(value.clone()),
@@ -439,13 +455,14 @@ priv fn opt_node(
             let all_lit: bool = true
             for i in 0u64..len {
                 ks.push(src.obj_keys[key_start + i].clone())
-                let nid: u64 = opt_node(src, src.children[child_start + i], mut b, config, bind_depth, depth + 1u64)
+                let nid: u64 = opt_node(src, src.children[child_start + i], mut b, config, bind_depth, depth + 1u64, mut had_dead)
                 if !(b.nodes[nid] is .Literal { .. }) {
                     all_lit = false
                 }
                 cids.push(nid)
             }
             if all_lit {
+                had_dead = true
                 let ob: std.json.ObjectBuilder = std.json.object()
                 for i in 0u64..len {
                     match b.nodes[cids[i]] {
@@ -463,13 +480,13 @@ priv fn opt_node(
         .Custom { name, arg_start, arg_len } => {
             let cids: Vec<u64> = Vec.with_capacity<u64>(arg_len)
             for i in 0u64..arg_len {
-                cids.push(opt_node(src, src.children[arg_start + i], mut b, config, bind_depth, depth + 1u64))
+                cids.push(opt_node(src, src.children[arg_start + i], mut b, config, bind_depth, depth + 1u64, mut had_dead))
             }
             let span: (u64, u64) = b.push_children(move cids)
             b.push_node(.Custom { name: name.clone(), arg_start: span.0, arg_len: span.1 })
         },
         .Op { op, arg_start, arg_len, single_literal_array } => {
-            opt_builtin_op(src, op, arg_start, arg_len, single_literal_array, mut b, config, bind_depth, depth)
+            opt_builtin_op(src, op, arg_start, arg_len, single_literal_array, mut b, config, bind_depth, depth, mut had_dead)
         },
     }
 }
@@ -484,6 +501,7 @@ priv fn opt_builtin_op(
     config: EvalConfig,
     bind_depth: u64,
     depth: u64,
+    mut had_dead: bool,
 ) -> u64 {
     // 1. Optimize children with accurate binding depth for iterator bodies
     let cids: Vec<u64> = Vec.with_capacity<u64>(arg_len)
@@ -493,35 +511,39 @@ priv fn opt_builtin_op(
         } else {
             bind_depth
         }
-        cids.push(opt_node(src, src.children[arg_start + i], mut b, config, child_bind, depth + 1u64))
+        cids.push(opt_node(src, src.children[arg_start + i], mut b, config, child_bind, depth + 1u64, mut had_dead))
     }
 
     // 2. Dead-branch elimination for `if` / `?:`
     if op is .If {
-        return opt_if(move cids, mut b, config)
+        return opt_if(move cids, mut b, config, mut had_dead)
     }
 
     // 3. Identity & absorbing elimination for `and` / `or`
     if op is .And {
-        return opt_bool_chain(.And, false, move cids, mut b, config)
+        return opt_bool_chain(.And, false, move cids, mut b, config, mut had_dead)
     }
     if op is .Or {
-        return opt_bool_chain(.Or, true, move cids, mut b, config)
+        return opt_bool_chain(.Or, true, move cids, mut b, config, mut had_dead)
     }
 
     // 4. Simplification for `??` (coalesce)
     if op is .Coalesce {
-        return opt_coalesce(move cids, mut b)
+        return opt_coalesce(move cids, mut b, mut had_dead)
     }
 
     // 5. Strength reduction for `!` and `!!`
     if op is .Not | .BoolCast {
-        return opt_truth(op, move cids, mut b, config)
+        return opt_truth(op, move cids, mut b, config, mut had_dead)
     }
 
     // 6. Partial folding of adjacent string literals in `cat`
     if op is .Cat && cids.len() >= 2u64 {
+        let before_len: u64 = cids.len()
         cids = fold_adjacent_cat_strings(move cids, mut b)
+        if cids.len() != before_len {
+            had_dead = true
+        }
         if cids.len() == 1u64 {
             match b.nodes[cids[0u64]] {
                 .Literal { value } => match value {
@@ -535,7 +557,11 @@ priv fn opt_builtin_op(
 
     // 7. Partial folding of leading integer literals in variadic `+` and `*`
     if (op is .Add | .Mul) && cids.len() >= 3u64 {
+        let before_len: u64 = cids.len()
         cids = fold_leading_ints(op, move cids, mut b)
+        if cids.len() != before_len {
+            had_dead = true
+        }
     }
 
     // Emit candidate node
@@ -545,14 +571,17 @@ priv fn opt_builtin_op(
     // 8. Full constant folding if the entire subtree is completely closed (independent of all data/scopes)
     if builder_is_closed(b, cand_id, 0u64, 0u64) {
         match try_fold_builder_node(b, cand_id, config) {
-            .Some(folded_val) => return b.push_node(.Literal { value: move folded_val }),
+            .Some(folded_val) => {
+                had_dead = true
+                return b.push_node(.Literal { value: move folded_val })
+            },
             .None => (),
         }
     }
     cand_id
 }
 
-priv fn opt_if(move cids: Vec<u64>, mut b: ArenaBuilder, config: EvalConfig) -> u64 {
+priv fn opt_if(move cids: Vec<u64>, mut b: ArenaBuilder, config: EvalConfig, mut had_dead: bool) -> u64 {
     let n: u64 = cids.len()
     if n == 0u64 {
         return b.push_node(.Literal { value: .Null })
@@ -560,12 +589,12 @@ priv fn opt_if(move cids: Vec<u64>, mut b: ArenaBuilder, config: EvalConfig) -> 
     if n == 1u64 {
         return cids[0u64]
     }
-    let kept: Vec<u64> = Vec.new<u64>()
+    let kept: Vec<u64> = Vec.with_capacity<u64>(n)
     let i: u64 = 0u64
     while i < n {
         if i + 1u64 == n {
-            // Trailing else clause
             if kept.is_empty() {
+                had_dead = true
                 return cids[i]
             }
             kept.push(cids[i])
@@ -573,6 +602,7 @@ priv fn opt_if(move cids: Vec<u64>, mut b: ArenaBuilder, config: EvalConfig) -> 
         }
         match builder_literal_truthy(b, cids[i], config) {
             .Some(true) => {
+                had_dead = true
                 if kept.is_empty() {
                     return cids[i + 1u64]
                 }
@@ -580,6 +610,7 @@ priv fn opt_if(move cids: Vec<u64>, mut b: ArenaBuilder, config: EvalConfig) -> 
                 break
             },
             .Some(false) => {
+                had_dead = true
                 i += 2u64
                 continue
             },
@@ -589,6 +620,9 @@ priv fn opt_if(move cids: Vec<u64>, mut b: ArenaBuilder, config: EvalConfig) -> 
                 i += 2u64
             },
         }
+    }
+    if kept.len() != n {
+        had_dead = true
     }
     if kept.is_empty() {
         return b.push_node(.Literal { value: .Null })
@@ -606,17 +640,19 @@ priv fn opt_bool_chain(
     move cids: Vec<u64>,
     mut b: ArenaBuilder,
     config: EvalConfig,
+    mut had_dead: bool,
 ) -> u64 {
     let n: u64 = cids.len()
     if n == 0u64 {
         return b.push_node(.Literal { value: .Null })
     }
-    let kept: Vec<u64> = Vec.new<u64>()
+    let kept: Vec<u64> = Vec.with_capacity<u64>(n)
     let last: u64 = n - 1u64
     for i in 0u64..n {
         let cid: u64 = cids[i]
         match builder_literal_truthy(b, cid, config) {
             .Some(tv) if tv == absorbing => {
+                had_dead = true
                 if kept.is_empty() {
                     return cid
                 }
@@ -624,11 +660,14 @@ priv fn opt_bool_chain(
                 break
             },
             .Some(_) if i < last => {
-                // Identity element followed by more arguments: strip!
+                had_dead = true
                 continue
             },
             _ => kept.push(cid),
         }
+    }
+    if kept.len() != n {
+        had_dead = true
     }
     if kept.len() == 1u64 {
         return kept[0u64]
@@ -637,12 +676,12 @@ priv fn opt_bool_chain(
     b.push_node(.Op { op, arg_start: span.0, arg_len: span.1, single_literal_array: false })
 }
 
-priv fn opt_coalesce(move cids: Vec<u64>, mut b: ArenaBuilder) -> u64 {
+priv fn opt_coalesce(move cids: Vec<u64>, mut b: ArenaBuilder, mut had_dead: bool) -> u64 {
     let n: u64 = cids.len()
     if n == 0u64 {
         return b.push_node(.Literal { value: .Null })
     }
-    let kept: Vec<u64> = Vec.new<u64>()
+    let kept: Vec<u64> = Vec.with_capacity<u64>(n)
     let last: u64 = n - 1u64
     for i in 0u64..n {
         let cid: u64 = cids[i]
@@ -652,8 +691,9 @@ priv fn opt_coalesce(move cids: Vec<u64>, mut b: ArenaBuilder) -> u64 {
                     if i == last && kept.is_empty() {
                         return cid
                     }
-                    // Leading/middle null is skipped by coalesce
+                    had_dead = true
                 } else {
+                    had_dead = true
                     if kept.is_empty() {
                         return cid
                     }
@@ -663,6 +703,9 @@ priv fn opt_coalesce(move cids: Vec<u64>, mut b: ArenaBuilder) -> u64 {
             },
             _ => kept.push(cid),
         }
+    }
+    if kept.len() != n {
+        had_dead = true
     }
     if kept.is_empty() {
         return b.push_node(.Literal { value: .Null })
@@ -674,7 +717,7 @@ priv fn opt_coalesce(move cids: Vec<u64>, mut b: ArenaBuilder) -> u64 {
     b.push_node(.Op { op: .Coalesce, arg_start: span.0, arg_len: span.1, single_literal_array: false })
 }
 
-priv fn opt_truth(op: OpKind, move cids: Vec<u64>, mut b: ArenaBuilder, config: EvalConfig) -> u64 {
+priv fn opt_truth(op: OpKind, move cids: Vec<u64>, mut b: ArenaBuilder, config: EvalConfig, mut had_dead: bool) -> u64 {
     let is_not: bool = op is .Not
     if cids.is_empty() {
         return b.push_node(.Literal { value: .Bool { value: is_not } })
@@ -683,11 +726,11 @@ priv fn opt_truth(op: OpKind, move cids: Vec<u64>, mut b: ArenaBuilder, config: 
         let arg_id: u64 = cids[0u64]
         match builder_literal_truthy(b, arg_id, config) {
             .Some(tv) => {
+                had_dead = true
                 return b.push_node(.Literal { value: .Bool { value: if is_not { !tv } else { tv } } })
             },
             .None => (),
         }
-        // Collapse nested `!` / `!!` and eliminate redundant `!!` over boolean-producing operators
         let inner_info: Option<(OpKind, u64, u64)> = match b.nodes[arg_id] {
             .Op { op: inner_op, arg_start: is, arg_len: il, .. } => .Some((inner_op, is, il)),
             _ => .None,
@@ -695,6 +738,7 @@ priv fn opt_truth(op: OpKind, move cids: Vec<u64>, mut b: ArenaBuilder, config: 
         match inner_info {
             .Some((inner_op, is, il)) => {
                 if (inner_op is .Not | .BoolCast) && il == 1u64 {
+                    had_dead = true
                     let inner_neg: bool = inner_op is .Not
                     let combined_op: OpKind = if is_not != inner_neg { .Not } else { .BoolCast }
                     let inner_arg: u64 = b.children[is]
@@ -704,6 +748,7 @@ priv fn opt_truth(op: OpKind, move cids: Vec<u64>, mut b: ArenaBuilder, config: 
                     return b.push_node(.Op { op: combined_op, arg_start: span.0, arg_len: span.1, single_literal_array: false })
                 }
                 if !is_not && inner_op.always_bool() {
+                    had_dead = true
                     return arg_id
                 }
             },

@@ -14,100 +14,323 @@ pub fn pure_sip_key() -> std.crypto.SipKey {
 /// Builds a `std.json.Value.List` from a `Vec<std.json.Value>`.
 pub fn value_list_from_vec(move xs: Vec<std.json.Value>) -> std.json.Value {
     let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.reserve(xs.len())
     for x in move xs {
         items.push(move x)
     }
     .List { items }
 }
 
+/// Unboxed numeric representation used by the zero-copy evaluator fast path.
+@derive(Copy, Eq)
+pub enum NumVal {
+    Int { pub v: i64 },
+    Float { pub v: f64 },
+    NotNum,
+}
+
+const POW10_F64: [f64; 16] = [
+    1.0f64,
+    10.0f64,
+    100.0f64,
+    1000.0f64,
+    10000.0f64,
+    100000.0f64,
+    1000000.0f64,
+    10000000.0f64,
+    100000000.0f64,
+    1000000000.0f64,
+    10000000000.0f64,
+    100000000000.0f64,
+    1000000000000.0f64,
+    10000000000000.0f64,
+    100000000000000.0f64,
+    1000000000000000.0f64,
+]
+
 /// Parses an exact signed 64-bit integer from a plain decimal string (rejects whitespace,
 /// leading `+`, fractions, exponents, and leading zeros except `"0"` / `"-0"`).
+@inline @overflow(wrap)
 pub fn parse_exact_i64(text: str) -> Option<i64> {
     let b: [u8] = text
     let n: u64 = b.len()
-    if n == 0u64 {
+    if n == 2u64 {
+        let d0: u8 = b[0u64] - 48u8
+        let d1: u8 = b[1u64] - 48u8
+        if (d0 - 1u8) <= 8u8 && d1 <= 9u8 {
+            return .Some((d0.to_u64() * 10u64 + d1.to_u64()).to_i64())
+        }
+    } else if n == 3u64 {
+        let d0: u8 = b[0u64] - 48u8
+        let d1: u8 = b[1u64] - 48u8
+        let d2: u8 = b[2u64] - 48u8
+        if (d0 - 1u8) <= 8u8 && d1 <= 9u8 && d2 <= 9u8 {
+            return .Some((d0.to_u64() * 100u64 + d1.to_u64() * 10u64 + d2.to_u64()).to_i64())
+        }
+    } else if n == 1u64 {
+        let d0: u8 = b[0u64] - 48u8
+        if d0 <= 9u8 {
+            return .Some(d0.to_i64())
+        }
+        return .None
+    } else if n == 4u64 {
+        let d0: u8 = b[0u64] - 48u8
+        let d1: u8 = b[1u64] - 48u8
+        let d2: u8 = b[2u64] - 48u8
+        let d3: u8 = b[3u64] - 48u8
+        if (d0 - 1u8) <= 8u8 && d1 <= 9u8 && d2 <= 9u8 && d3 <= 9u8 {
+            return .Some((d0.to_u64() * 1000u64 + d1.to_u64() * 100u64 + d2.to_u64() * 10u64 + d3.to_u64()).to_i64())
+        }
+    } else if n == 0u64 {
         return .None
     }
     let i: u64 = 0u64
-    if b[0] == '-' {
+    let neg: bool = false
+    if b[0u64] == 45u8 {
+        neg = true
         i = 1u64
         if i >= n {
             return .None
         }
     }
     let digits: u64 = n - i
-    if digits > 19u64 {
-        return .None
-    }
     let first: u8 = b[i]
-    if first == '0' {
-        if digits == 1u64 {
-            return .Some(0i64)
-        }
+    if first == 48u8 {
+        return if digits == 1u64 { .Some(0i64) } else { .None }
+    }
+    let d0: u8 = first - 48u8
+    if d0 > 9u8 || digits > 19u64 {
         return .None
     }
-    if first < '1' || first > '9' {
-        return .None
-    }
-    let j: u64 = i
+    let acc: u64 = d0.to_u64()
+    let j: u64 = i + 1u64
     while j < n {
-        let c: u8 = b[j]
-        if c < '0' || c > '9' {
+        let d: u8 = b[j] - 48u8
+        if d > 9u8 {
             return .None
         }
-        j += 1u64
+        acc = acc * 10u64 + d.to_u64()
+        j = j + 1u64
     }
-    try {
-        .Some(std.num.parse_i64(text)?)
-    } catch {
-        std.Malformed { .. } => .None,
-        std.Overflow { .. } => .None,
+    if digits == 19u64 {
+        if neg {
+            if acc > 9223372036854775808u64 {
+                return .None
+            }
+            if acc == 9223372036854775808u64 {
+                return .Some(std.i64.MIN)
+            }
+            return .Some(0i64 - acc.to_i64())
+        } else {
+            if acc > 9223372036854775807u64 {
+                return .None
+            }
+            return .Some(acc.to_i64())
+        }
     }
+    if neg { .Some(0i64 - acc.to_i64()) } else { .Some(acc.to_i64()) }
 }
 
 /// Parses a non-negative array index (`0`, `1`, ...) from `text`.
+@inline @overflow(wrap)
 pub fn parse_array_index(text: str) -> Option<u64> {
     let b: [u8] = text
     let n: u64 = b.len()
     if n == 0u64 || n > 19u64 {
         return .None
     }
-    if b[0] == '0' {
+    let first: u8 = b[0u64]
+    if first == 48u8 {
         return if n == 1u64 { .Some(0u64) } else { .None }
     }
-    if b[0] < '1' || b[0] > '9' {
+    let d0: u8 = first - 48u8
+    if d0 > 9u8 {
         return .None
     }
-    let acc: u64 = 0u64
-    for i in 0u64..n {
-        let c: u8 = b[i]
-        if c < '0' || c > '9' {
+    let acc: u64 = d0.to_u64()
+    for i in 1u64..n {
+        let d: u8 = b[i] - 48u8
+        if d > 9u8 {
             return .None
         }
-        acc = acc * 10u64 + (c - '0').to_u64()
+        acc = acc * 10u64 + d.to_u64()
     }
     .Some(acc)
 }
 
-/// Parses a string as a finite `f64`, rejecting `"NaN"`, `"inf"`, `"infinity"`, and overflow.
-pub fn parse_finite_f64_str(s: str) -> Option<f64> {
-    let trimmed: str = s.trim()
-    let b: [u8] = trimmed
+@cold
+priv fn parse_json_f64_slow(text: str) -> Option<f64> {
+    try {
+        let f: f64 = std.json.decode<f64>(text)?
+        if std.f64.is_finite(f) { .Some(f) } else { .None }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Single-pass parser for a JSON number token text into exact `NumVal.Int` or IEEE-754 `NumVal.Float`.
+@inline @overflow(wrap)
+pub fn parse_json_num(text: str) -> NumVal {
+    let b: [u8] = text
     let n: u64 = b.len()
-    if n == 0u64 {
+    if n == 2u64 {
+        let d0: u8 = b[0u64] - 48u8
+        let d1: u8 = b[1u64] - 48u8
+        if (d0 - 1u8) <= 8u8 && d1 <= 9u8 {
+            return .Int { v: (d0.to_u64() * 10u64 + d1.to_u64()).to_i64() }
+        }
+    } else if n == 3u64 {
+        let d0: u8 = b[0u64] - 48u8
+        let d1: u8 = b[1u64] - 48u8
+        let d2: u8 = b[2u64] - 48u8
+        if (d0 - 1u8) <= 8u8 && d1 <= 9u8 && d2 <= 9u8 {
+            return .Int { v: (d0.to_u64() * 100u64 + d1.to_u64() * 10u64 + d2.to_u64()).to_i64() }
+        }
+    } else if n == 1u64 {
+        let d0: u8 = b[0u64] - 48u8
+        if d0 <= 9u8 {
+            return .Int { v: d0.to_i64() }
+        }
+        return .NotNum
+    } else if n == 4u64 {
+        let d0: u8 = b[0u64] - 48u8
+        let d1: u8 = b[1u64] - 48u8
+        let d2: u8 = b[2u64] - 48u8
+        let d3: u8 = b[3u64] - 48u8
+        if (d0 - 1u8) <= 8u8 && d1 <= 9u8 && d2 <= 9u8 && d3 <= 9u8 {
+            return .Int { v: (d0.to_u64() * 1000u64 + d1.to_u64() * 100u64 + d2.to_u64() * 10u64 + d3.to_u64()).to_i64() }
+        }
+    } else if n == 0u64 {
+        return .NotNum
+    }
+    let i: u64 = 0u64
+    let neg: bool = false
+    if b[0u64] == 45u8 {
+        neg = true
+        i = 1u64
+        if i >= n {
+            return .NotNum
+        }
+    }
+    let first: u8 = b[i]
+    let acc: u64 = 0u64
+    let int_digits: u64 = 0u64
+    if first == 48u8 {
+        int_digits = 1u64
+        i = i + 1u64
+        if i == n {
+            return .Int { v: 0i64 }
+        }
+        if b[i] != 46u8 && b[i] != 101u8 && b[i] != 69u8 {
+            return .NotNum
+        }
+    } else {
+        let d0: u8 = first - 48u8
+        if d0 > 9u8 {
+            return .NotNum
+        }
+        acc = d0.to_u64()
+        int_digits = 1u64
+        i = i + 1u64
+        while i < n {
+            let d: u8 = b[i] - 48u8
+            if d > 9u8 {
+                break
+            }
+            int_digits = int_digits + 1u64
+            if int_digits <= 19u64 {
+                acc = acc * 10u64 + d.to_u64()
+            }
+            i = i + 1u64
+        }
+        if i == n {
+            if int_digits < 19u64 {
+                return .Int { v: if neg { 0i64 - acc.to_i64() } else { acc.to_i64() } }
+            }
+            if int_digits == 19u64 {
+                if neg {
+                    if acc < 9223372036854775808u64 {
+                        return .Int { v: 0i64 - acc.to_i64() }
+                    }
+                    if acc == 9223372036854775808u64 {
+                        return .Int { v: std.i64.MIN }
+                    }
+                } else if acc <= 9223372036854775807u64 {
+                    return .Int { v: acc.to_i64() }
+                }
+            }
+            return match parse_json_f64_slow(text) {
+                .Some(f) => .Float { v: f },
+                .None => .NotNum,
+            }
+        }
+    }
+    // Fast exact decimal path: `int.frac` with total digits <= 15 (exact IEEE-754 single rounding)
+    if b[i] == 46u8 && int_digits <= 15u64 {
+        let j: u64 = i + 1u64
+        if j >= n {
+            return .NotNum
+        }
+        let frac_digits: u64 = 0u64
+        let total_digits: u64 = int_digits
+        while j < n {
+            let d: u8 = b[j] - 48u8
+            if d > 9u8 {
+                break
+            }
+            frac_digits = frac_digits + 1u64
+            total_digits = total_digits + 1u64
+            if total_digits <= 15u64 {
+                acc = acc * 10u64 + d.to_u64()
+            }
+            j = j + 1u64
+        }
+        if j == n && frac_digits > 0u64 && total_digits <= 15u64 {
+            let mag: f64 = acc.to_f64() / POW10_F64[frac_digits]
+            return .Float { v: if neg { 0.0f64 - mag } else { mag } }
+        }
+    }
+    match parse_json_f64_slow(text) {
+        .Some(f) => .Float { v: f },
+        .None => .NotNum,
+    }
+}
+
+/// Parses a string as a finite `f64`, rejecting `"NaN"`, `"inf"`, `"infinity"`, and overflow.
+@overflow(wrap)
+pub fn parse_finite_f64_str(s: str) -> Option<f64> {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let lo: u64 = 0u64
+    while lo < n && (b[lo] == 32u8 || b[lo] == 9u8 || b[lo] == 10u8 || b[lo] == 13u8) {
+        lo = lo + 1u64
+    }
+    let hi: u64 = n
+    while hi > lo && (b[hi - 1u64] == 32u8 || b[hi - 1u64] == 9u8 || b[hi - 1u64] == 10u8 || b[hi - 1u64] == 13u8) {
+        hi = hi - 1u64
+    }
+    if lo >= hi {
         return .None
     }
-    let first: u8 = b[0]
-    if first != '-' && first != '+' && first != '.' && (first < '0' || first > '9') {
+    let first: u8 = b[lo]
+    if first != 45u8 && first != 43u8 && first != 46u8 && (first - 48u8) > 9u8 {
         return .None
     }
-    // Reject non-ASCII or alphabetic tokens like "NaN", "inf", "Infinity"
+    // Fast path for plain decimal JSON-like strings without leading '+' or '.'
+    if first != 43u8 && first != 46u8 {
+        let trimmed: view str = s[lo..hi]
+        match parse_json_num(trimmed) {
+            .Int { v } => return .Some(v.to_f64()),
+            .Float { v } => return .Some(v),
+            .NotNum => (),
+        }
+    }
     let has_digit: bool = false
-    for i in 0u64..n {
+    for i in lo..hi {
         let c: u8 = b[i]
-        if c >= '0' && c <= '9' {
+        if (c - 48u8) <= 9u8 {
             has_digit = true
-        } else if c == '+' || c == '-' || c == '.' || c == 'e' || c == 'E' {
+        } else if c == 43u8 || c == 45u8 || c == 46u8 || c == 101u8 || c == 69u8 {
             ()
         } else {
             return .None
@@ -116,9 +339,8 @@ pub fn parse_finite_f64_str(s: str) -> Option<f64> {
     if !has_digit {
         return .None
     }
-    // Try exact i64 first, then std.num.parse_f64
     try {
-        let f: f64 = std.num.parse_f64(trimmed)?
+        let f: f64 = std.num.parse_f64_bytes(b[lo..hi])?
         if std.f64.is_finite(f) { .Some(f) } else { .None }
     } catch {
         std.Malformed { .. } => .None,
@@ -126,15 +348,12 @@ pub fn parse_finite_f64_str(s: str) -> Option<f64> {
 }
 
 /// Parses a JSON number token text as a finite `f64`.
+@inline
 pub fn number_text_to_f64(text: str) -> Option<f64> {
-    match parse_exact_i64(text) {
-        .Some(i) => .Some(i.to_f64()),
-        .None => try {
-            let f: f64 = std.json.decode<f64>(text)?
-            if std.f64.is_finite(f) { .Some(f) } else { .None }
-        } catch {
-            std.json.Bad { .. } => .None,
-        },
+    match parse_json_num(text) {
+        .Int { v } => .Some(v.to_f64()),
+        .Float { v } => .Some(v),
+        .NotNum => .None,
     }
 }
 
@@ -164,6 +383,42 @@ pub fn value_from_f64_clean(f: f64) -> std.json.Value {
     if f == 0.0f64 {
         return std.json.Value.from_i64(0i64)
     }
+    // Exact dyadic /8 fast path: bit-exact IEEE-754 integers and .125/.25/.375/.5/.625/.75/.875
+    // in [-2^50, 2^50] with zero Ryū overhead and zero heap allocations (SSO).
+    if f >= -1125899906842624.0f64 && f <= 1125899906842624.0f64 {
+        let s8: f64 = f * 8.0f64
+        if std.f64.trunc(s8) == s8 {
+            let si: i64 = s8.to_i64()
+            let neg: bool = si < 0i64
+            let mag: u64 = if neg { (0i64 - si).to_u64() } else { si.to_u64() }
+            let q: u64 = mag >> 3u64
+            let rem: u64 = mag & 7u64
+            if rem == 0u64 {
+                return std.json.Value.from_i64(if neg { 0i64 - q.to_i64() } else { q.to_i64() })
+            }
+            let s: str = ""
+            if neg {
+                s.push("-")
+            }
+            s.push_u64(q)
+            if rem == 4u64 {
+                s.push(".5")
+            } else if rem == 2u64 {
+                s.push(".25")
+            } else if rem == 6u64 {
+                s.push(".75")
+            } else if rem == 1u64 {
+                s.push(".125")
+            } else if rem == 3u64 {
+                s.push(".375")
+            } else if rem == 5u64 {
+                s.push(".625")
+            } else {
+                s.push(".875")
+            }
+            return .Number { value: std.json.Number { text: s } }
+        }
+    }
     // Whole float within safe exact integer range (-2^53 .. 2^53) -> emit as integer
     if std.f64.trunc(f) == f && f >= -9007199254740992.0f64 && f <= 9007199254740992.0f64 {
         return std.json.Value.from_i64(f.to_i64())
@@ -181,34 +436,37 @@ pub fn is_truthy(v: std.json.Value) -> bool {
 }
 
 /// Evaluates truthiness under an explicit `TruthinessMode`.
+@inline
 pub fn is_truthy_with(v: std.json.Value, mode: TruthinessMode) -> bool {
     match mode {
-        .StrictBoolean => match v {
+        .Standard => match v {
             .Null => false,
             .Bool { value } => value,
-            .Number { .. } | .Str { .. } | .List { .. } | .Object { .. } => true,
+            .Number { value } => match parse_json_num(value.text) {
+                .Int { v: iv } => iv != 0i64,
+                .Float { v: fv } => fv != 0.0f64,
+                .NotNum => false,
+            },
+            .Str { value } => value.len() > 0u64,
+            .List { items } => items.len() > 0u64,
+            .Object { keys, values } => std.num.min<u64>(keys.len(), values.len()) > 0u64,
         },
         .JsObjectTruthy => match v {
             .Null => false,
             .Bool { value } => value,
-            .Number { value } => match number_text_to_f64(value.text) {
-                .Some(f) => f != 0.0f64 && !std.f64.is_nan(f),
-                .None => false,
+            .Number { value } => match parse_json_num(value.text) {
+                .Int { v: iv } => iv != 0i64,
+                .Float { v: fv } => fv != 0.0f64,
+                .NotNum => false,
             },
             .Str { value } => value.len() > 0u64,
             .List { items } => items.len() > 0u64,
             .Object { .. } => true,
         },
-        .Standard => match v {
+        .StrictBoolean => match v {
             .Null => false,
             .Bool { value } => value,
-            .Number { value } => match number_text_to_f64(value.text) {
-                .Some(f) => f != 0.0f64 && !std.f64.is_nan(f),
-                .None => false,
-            },
-            .Str { value } => value.len() > 0u64,
-            .List { items } => items.len() > 0u64,
-            .Object { keys, values } => std.num.min<u64>(keys.len(), values.len()) > 0u64,
+            .Number { .. } | .Str { .. } | .List { .. } | .Object { .. } => true,
         },
     }
 }
@@ -270,51 +528,130 @@ pub fn value_type_name(v: std.json.Value) -> str {
     }
 }
 
-/// Exact numeric equality between two JSON number texts (preserves full `i64` precision above `2^53`).
-pub fn numbers_equal(a_text: str, b_text: str) -> bool {
-    let ai: Option<i64> = parse_exact_i64(a_text)
-    let bi: Option<i64> = parse_exact_i64(b_text)
-    match (ai, bi) {
-        (.Some(x), .Some(y)) => x == y,
-        (.Some(x), .None) => match number_text_to_f64(b_text) {
-            .Some(fy) => {
-                if x < -9007199254740992i64 || x > 9007199254740992i64 {
-                    if std.f64.trunc(fy) != fy { return false }
+/// Coerces a JSON string to `NumVal` (`""` -> `0`, numeric text -> `Int`/`Float`, else `NotNum`).
+@inline
+pub fn parse_str_to_num(s: str) -> NumVal {
+    if s.len() == 0u64 {
+        return .Int { v: 0i64 }
+    }
+    match parse_json_num(s) {
+        .Int { v } => .Int { v },
+        .Float { v } => .Float { v },
+        .NotNum => match parse_finite_f64_str(s) {
+            .Some(f) => {
+                if std.f64.trunc(f) == f && f >= -9007199254740992.0f64 && f <= 9007199254740992.0f64 {
+                    .Int { v: f.to_i64() }
+                } else {
+                    .Float { v: f }
                 }
-                x.to_f64() == fy
             },
-            .None => false,
-        },
-        (.None, .Some(y)) => match number_text_to_f64(a_text) {
-            .Some(fx) => {
-                if y < -9007199254740992i64 || y > 9007199254740992i64 {
-                    if std.f64.trunc(fx) != fx { return false }
-                }
-                fx == y.to_f64()
-            },
-            .None => false,
-        },
-        (.None, .None) => match (number_text_to_f64(a_text), number_text_to_f64(b_text)) {
-            (.Some(fx), .Some(fy)) => fx == fy,
-            _ => a_text == b_text,
+            .None => .NotNum,
         },
     }
 }
 
+/// Coerces a JSON value to `NumVal` in a single pass (never parsing a number text twice).
+@inline
+pub fn coerce_json_to_num(v: std.json.Value) -> NumVal {
+    match v {
+        .Number { value } => parse_json_num(value.text),
+        .Str { value } => parse_str_to_num(value),
+        .Bool { value } => .Int { v: if value { 1i64 } else { 0i64 } },
+        .Null => .Int { v: 0i64 },
+        .List { .. } | .Object { .. } => .NotNum,
+    }
+}
+
+/// Exact equality between two `NumVal`s (preserving full `i64` precision above `2^53`).
+@inline
+pub fn num_equal(a: NumVal, b: NumVal) -> bool {
+    match (a, b) {
+        (.Int { v: x }, .Int { v: y }) => x == y,
+        (.Int { v: x }, .Float { v: fy }) => {
+            if x < -9007199254740992i64 || x > 9007199254740992i64 {
+                if std.f64.trunc(fy) != fy { return false }
+            }
+            x.to_f64() == fy
+        },
+        (.Float { v: fx }, .Int { v: y }) => {
+            if y < -9007199254740992i64 || y > 9007199254740992i64 {
+                if std.f64.trunc(fx) != fx { return false }
+            }
+            fx == y.to_f64()
+        },
+        (.Float { v: fx }, .Float { v: fy }) => fx == fy,
+        _ => false,
+    }
+}
+
+/// Ordered comparison between two `i64` values.
+@inline
+pub fn eval_ord_i64(a: i64, b: i64, op: OpKind) -> bool {
+    match op {
+        .Lt => a < b,
+        .Le => a <= b,
+        .Gt => a > b,
+        .Ge => a >= b,
+        _ => false,
+    }
+}
+
+/// Ordered comparison between two `f64` values.
+@inline
+pub fn eval_ord_f64_pub(a: f64, b: f64, op: OpKind) -> bool {
+    match op {
+        .Lt => a < b,
+        .Le => a <= b,
+        .Gt => a > b,
+        .Ge => a >= b,
+        _ => false,
+    }
+}
+
+/// Ordered comparison between two `NumVal`s.
+@inline
+pub fn eval_ord_num(a: NumVal, b: NumVal, op: OpKind) -> bool {
+    match (a, b) {
+        (.Int { v: x }, .Int { v: y }) => eval_ord_i64(x, y, op),
+        (.Int { v: x }, .Float { v: fy }) => eval_ord_f64_pub(x.to_f64(), fy, op),
+        (.Float { v: fx }, .Int { v: y }) => eval_ord_f64_pub(fx, y.to_f64(), op),
+        (.Float { v: fx }, .Float { v: fy }) => eval_ord_f64_pub(fx, fy, op),
+        _ => false,
+    }
+}
+
+/// Exact numeric equality between two JSON number texts (preserves full `i64` precision above `2^53`).
+@inline
+pub fn numbers_equal(a_text: str, b_text: str) -> bool {
+    let na: NumVal = parse_json_num(a_text)
+    let nb: NumVal = parse_json_num(b_text)
+    if (na is .NotNum) && (nb is .NotNum) {
+        return a_text == b_text
+    }
+    num_equal(na, nb)
+}
+
 /// Compares two JSON number texts returning `-1i8` (`<`), `0i8` (`==`), or `1i8` (`>`).
+@inline
 pub fn numbers_cmp(a_text: str, b_text: str) -> Option<i8> {
-    let ai: Option<i64> = parse_exact_i64(a_text)
-    let bi: Option<i64> = parse_exact_i64(b_text)
-    match (ai, bi) {
-        (.Some(x), .Some(y)) => {
+    let na: NumVal = parse_json_num(a_text)
+    let nb: NumVal = parse_json_num(b_text)
+    match (na, nb) {
+        (.Int { v: x }, .Int { v: y }) => {
             if x < y { .Some(-1i8) } else if x > y { .Some(1i8) } else { .Some(0i8) }
         },
-        _ => match (number_text_to_f64(a_text), number_text_to_f64(b_text)) {
-            (.Some(fx), .Some(fy)) => {
-                if fx < fy { .Some(-1i8) } else if fx > fy { .Some(1i8) } else { .Some(0i8) }
-            },
-            _ => .None,
+        (.Int { v: x }, .Float { v: fy }) => {
+            let fx: f64 = x.to_f64()
+            if fx < fy { .Some(-1i8) } else if fx > fy { .Some(1i8) } else { .Some(0i8) }
         },
+        (.Float { v: fx }, .Int { v: y }) => {
+            let fy: f64 = y.to_f64()
+            if fx < fy { .Some(-1i8) } else if fx > fy { .Some(1i8) } else { .Some(0i8) }
+        },
+        (.Float { v: fx }, .Float { v: fy }) => {
+            if fx < fy { .Some(-1i8) } else if fx > fy { .Some(1i8) } else { .Some(0i8) }
+        },
+        _ => .None,
     }
 }
 
@@ -503,13 +840,12 @@ pub fn compare_ordered(
     op: OpKind,
     config: EvalConfig,
 ) -> bool fails { LogicError } {
-    // Fast path: Number vs Number
+    // Fast path: Number vs Number or Str vs Str
     match (a, b) {
         (.Number { value: x }, .Number { value: y }) => {
-            return match numbers_cmp(x.text, y.text) {
-                .Some(ord) => eval_ord_i8(ord, op),
-                .None => false,
-            }
+            let na: NumVal = parse_json_num(x.text)
+            let nb: NumVal = parse_json_num(y.text)
+            return eval_ord_num(na, nb, op)
         },
         (.Str { value: x }, .Str { value: y }) => {
             return eval_ord_i8(str_cmp(x, y), op)
@@ -525,45 +861,25 @@ pub fn compare_ordered(
         return false
     }
 
-    // Coerce scalars to numbers
-    let la: Option<f64> = coerce_to_f64(a)
-    let rb: Option<f64> = coerce_to_f64(b)
-    match (la, rb) {
-        (.Some(fa), .Some(fb)) => {
-            // Preserve exact integer comparison when both coerce to exact i64
-            match (coerce_to_i64(a), coerce_to_i64(b)) {
-                (.Some(ia), .Some(ib)) => {
-                    let ord: i8 = if ia < ib { -1i8 } else if ia > ib { 1i8 } else { 0i8 }
-                    eval_ord_i8(ord, op)
-                },
-                _ => eval_ord_f64(fa, fb, op),
-            }
-        },
-        _ => {
-            if config.ordered_comparison_errors && ((a.is_number() && b.is_str()) || (a.is_str() && b.is_number())) {
-                fail LogicError.NaN { op: op.name() }
-            }
-            false
-        },
+    // Coerce scalars to numbers in a single pass
+    let na: NumVal = coerce_json_to_num(a)
+    let nb: NumVal = coerce_json_to_num(b)
+    if !(na is .NotNum) && !(nb is .NotNum) {
+        return eval_ord_num(na, nb, op)
     }
+    if config.ordered_comparison_errors && ((a.is_number() && b.is_str()) || (a.is_str() && b.is_number())) {
+        fail LogicError.NaN { op: op.name() }
+    }
+    false
 }
 
+@inline
 priv fn eval_ord_i8(ord: i8, op: OpKind) -> bool {
     match op {
         .Lt => ord < 0i8,
         .Le => ord <= 0i8,
         .Gt => ord > 0i8,
         .Ge => ord >= 0i8,
-        _ => false,
-    }
-}
-
-priv fn eval_ord_f64(a: f64, b: f64, op: OpKind) -> bool {
-    match op {
-        .Lt => a < b,
-        .Le => a <= b,
-        .Gt => a > b,
-        .Ge => a >= b,
         _ => false,
     }
 }
@@ -580,18 +896,21 @@ priv fn is_utf8_lead(b: u8) -> bool {
 }
 
 /// Counts Unicode scalar values (characters) in a valid UTF-8 string `s`.
+@overflow(wrap)
 pub fn utf8_char_count(s: str) -> u64 {
     let bs: [u8] = s
+    let n: u64 = bs.len()
     let count: u64 = 0u64
-    for i in 0u64..bs.len() {
+    for i in 0u64..n {
         if is_utf8_lead(bs[i]) {
-            count += 1u64
+            count = count + 1u64
         }
     }
     count
 }
 
 /// Returns the byte offset of the `char_idx`-th Unicode scalar in `s`, or `s.len()` if past end.
+@overflow(wrap)
 pub fn utf8_char_to_byte(s: str, char_idx: u64) -> u64 {
     if char_idx == 0u64 {
         return 0u64
@@ -604,19 +923,114 @@ pub fn utf8_char_to_byte(s: str, char_idx: u64) -> u64 {
             if seen == char_idx {
                 return i
             }
-            seen += 1u64
+            seen = seen + 1u64
         }
     }
     n
 }
 
-/// Computes JSONLogic `substr(text, start, length?)` on Unicode scalar indices.
-///
-/// Negative `start` counts backward from the end (clamped to `0`).
-/// Positive `length` takes up to `length` chars starting at `start`.
-/// Negative `length` specifies the number of chars to omit from the end of `text`.
-pub fn eval_substr(text: str, start: i64, length_opt: Option<i64>) -> str {
-    let total: u64 = utf8_char_count(text)
+/// Zero-copy slice version of JSONLogic `substr(text, start, length?)` on Unicode scalar indices.
+@overflow(wrap)
+pub fn eval_substr_view(text: str, start: i64, length_opt: Option<i64>) -> view str {
+    let bs: [u8] = text
+    let n: u64 = bs.len()
+    if n == 0u64 {
+        return text[0u64..0u64]
+    }
+    // Fast prefix path: `start == 0` and non-negative explicit length — inspects only `take` scalars!
+    if start == 0i64 {
+        match length_opt {
+            .Some(len) if len >= 0i64 => {
+                if len == 0i64 {
+                    return text[0u64..0u64]
+                }
+                let take: u64 = len.to_u64()
+                if take >= n {
+                    return text[0u64..n]
+                }
+                let seen: u64 = 0u64
+                for i in 0u64..n {
+                    if is_utf8_lead(bs[i]) {
+                        if seen == take {
+                            return text[0u64..i]
+                        }
+                        seen = seen + 1u64
+                    }
+                }
+                return text[0u64..n]
+            },
+            _ => (),
+        }
+    }
+    // Fast reverse suffix path: `start < 0` with no length — scans backwards only `-start` scalars!
+    if start < 0i64 {
+        match length_opt {
+            .None => {
+                let back: u64 = if start == std.i64.MIN { n } else { (0i64 - start).to_u64() }
+                if back >= n {
+                    return text[0u64..n]
+                }
+                let seen: u64 = 0u64
+                let idx: u64 = n
+                while idx > 0u64 {
+                    idx = idx - 1u64
+                    if is_utf8_lead(bs[idx]) {
+                        seen = seen + 1u64
+                        if seen == back {
+                            return text[idx..n]
+                        }
+                    }
+                }
+                return text[0u64..n]
+            },
+            _ => (),
+        }
+    }
+    // Fast non-negative start and non-negative explicit length — never scans past end!
+    if start > 0i64 {
+        match length_opt {
+            .Some(len) if len >= 0i64 => {
+                if len == 0i64 {
+                    return text[0u64..0u64]
+                }
+                let want_start: u64 = start.to_u64()
+                let take: u64 = len.to_u64()
+                if want_start >= n {
+                    return text[0u64..0u64]
+                }
+                let seen: u64 = 0u64
+                let b_start: u64 = n
+                let b_end: u64 = n
+                let found_start: bool = false
+                let target_end: u64 = if take > n - want_start { n } else { want_start + take }
+                for i in 0u64..n {
+                    if is_utf8_lead(bs[i]) {
+                        if !found_start && seen == want_start {
+                            b_start = i
+                            found_start = true
+                        }
+                        if found_start && seen == target_end {
+                            b_end = i
+                            break
+                        }
+                        seen = seen + 1u64
+                    }
+                }
+                if !found_start || b_start >= b_end {
+                    return text[0u64..0u64]
+                }
+                return text[b_start..b_end]
+            },
+            _ => (),
+        }
+    }
+    // Single-pass ASCII / UTF-8 char count
+    let total: u64 = 0u64
+    for i in 0u64..n {
+        if is_utf8_lead(bs[i]) {
+            total = total + 1u64
+        }
+    }
     let actual_start: u64 = if start < 0i64 {
         let back: u64 = if start == std.i64.MIN { total } else { (0i64 - start).to_u64() }
         if back >= total { 0u64 } else { total - back }
@@ -639,9 +1053,37 @@ pub fn eval_substr(text: str, start: i64, length_opt: Option<i64>) -> str {
         },
     }
     if actual_start >= actual_end {
-        return ""
+        return text[0u64..0u64]
+    }
+    // Pure ASCII fast path: char indices == byte indices (zero extra scans!)
+    if total == n {
+        return text[actual_start..actual_end]
     }
     let b_start: u64 = utf8_char_to_byte(text, actual_start)
-    let b_end: u64 = utf8_char_to_byte(text, actual_end)
-    text[b_start..b_end].clone()
+    let b_end: u64 = if actual_end == total {
+        n
+    } else {
+        let seen: u64 = actual_start
+        let found: u64 = n
+        for i in b_start..n {
+            if is_utf8_lead(bs[i]) {
+                if seen == actual_end {
+                    found = i
+                    break
+                }
+                seen = seen + 1u64
+            }
+        }
+        found
+    }
+    text[b_start..b_end]
+}
+
+/// Computes JSONLogic `substr(text, start, length?)` on Unicode scalar indices.
+///
+/// Negative `start` counts backward from the end (clamped to `0`).
+/// Positive `length` takes up to `length` chars starting at `start`.
+/// Negative `length` specifies the number of chars to omit from the end of `text`.
+pub fn eval_substr(text: str, start: i64, length_opt: Option<i64>) -> str {
+    eval_substr_view(text, start, length_opt).to_owned()
 }

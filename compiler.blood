@@ -61,12 +61,16 @@ pub fn ArenaBuilder.push_obj_keys(mut b: ArenaBuilder, move ks: Vec<str>) -> u64
 
 /// Finalizes the builder into a `CompiledLogic` with the given `root` node ID.
 pub fn ArenaBuilder.finish(move b: ArenaBuilder, root: u64) -> CompiledLogic {
+    let (fast_nodes, fast_flags, dot_hints): (Vec<FastNode>, u32, Vec<DotHint>) = build_fast_plan(b.nodes, b.children, b.segments)
     CompiledLogic {
         nodes: b.nodes,
         children: b.children,
         segments: b.segments,
         obj_keys: b.obj_keys,
         root,
+        fast_nodes,
+        fast_flags,
+        dot_hints,
     }
 }
 
@@ -78,17 +82,31 @@ pub fn make_path_seg(key: str) -> PathSeg {
     }
 }
 
+priv fn make_path_seg_owned(move key: str) -> PathSeg {
+    match parse_array_index(key) {
+        .Some(idx) => .FieldOrIndex { key, idx },
+        .None => .Field { key },
+    }
+}
+
 /// Splits a dotted JSONLogic `var` path (e.g. `"a.b.0"`) into `PathSeg`s.
 /// An empty string `""` produces zero segments (referring to the whole current scope).
+@overflow(wrap)
 pub fn split_dotted_path(path: str) -> Vec<PathSeg> {
     let out: Vec<PathSeg> = Vec.new<PathSeg>()
-    if path.len() == 0u64 {
+    let bs: [u8] = path
+    let n: u64 = bs.len()
+    if n == 0u64 {
         return out
     }
-    let parts: Vec<str> = path.split(".")
-    for p in move parts {
-        out.push(make_path_seg(p))
+    let start: u64 = 0u64
+    for i in 0u64..n {
+        if bs[i] == 46u8 {
+            out.push(make_path_seg_owned(move path[start..i].clone()))
+            start = i + 1u64
+        }
     }
+    out.push(make_path_seg_owned(move path[start..n].clone()))
     out
 }
 

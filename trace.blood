@@ -372,34 +372,10 @@ priv fn traverse_segs_pub(
     if seg_len == 0u64 {
         return .Some(start_val.clone())
     }
-    let cur: std.json.Value = start_val.clone()
-    for i in 0u64..seg_len {
-        let next_opt: Option<std.json.Value> = match cur {
-            .Object { .. } => match c.segments[seg_start + i] {
-                .Field { key } => match cur.get_view(key) {
-                    .Some(v) => .Some(v.to_owned()),
-                    .None => .None,
-                },
-                .FieldOrIndex { key, .. } => match cur.get_view(key) {
-                    .Some(v) => .Some(v.to_owned()),
-                    .None => .None,
-                },
-            },
-            .List { .. } => match c.segments[seg_start + i] {
-                .FieldOrIndex { idx, .. } => match cur.at_view(idx) {
-                    .Some(v) => .Some(v.to_owned()),
-                    .None => .None,
-                },
-                .Field { .. } => .None,
-            },
-            _ => .None,
-        }
-        match next_opt {
-            .Some(next) => cur = move next,
-            .None => return .None,
-        }
+    match traverse_segs_view(c, seg_start, seg_len, start_val) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
     }
-    .Some(cur)
 }
 
 priv fn trace_builtin_op(
