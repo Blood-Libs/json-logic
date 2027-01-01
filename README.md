@@ -1,7 +1,7 @@
 # `json_logic` — Pure Blood JSONLogic Compiler, Evaluator, Optimizer & Trace Explainer
 
 <!-- blood-libs:header:start -->
-<p align="left"><a href="https://github.com/Blood-Libs/json-logic/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/json-logic/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-apache2.svg" alt="Apache-2.0"></p>
+<p align="left"><a href="https://github.com/Blood-Libs/json-logic/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/json-logic/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-apache2.svg" alt="Apache-2.0"> <a href="https://nerdofertas.com/"><img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/sponsor-nerd-ofertas.svg" alt="sponsor: Nerd Ofertas"></a></p>
 
 > **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/json-logic@v0.2.0 --name json_logic`
 > **Docs & Benchmarks:** [blood-libs.github.io/json-logic/](https://blood-libs.github.io/json-logic/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Parsers, Queries & Languages
@@ -151,6 +151,22 @@ Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3
 
 > **Honest note:** Rust leads **1.56×** natively (`0.578 ms` vs `0.370 ms`) and Rust leads **1.74×** in WASM32 (-61% `Oz` gz), with `0 unsafe`, `caps: []`, -67% native ELF, and -40% Peak RSS.
 <!-- blood-libs:benchmarks:end -->
+
+<!-- blood-libs:sponsor:start -->
+## Sponsor
+
+<p align="center">
+  <a href="https://nerdofertas.com/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/sponsor-strip-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/sponsor-strip-light.svg">
+      <img alt="Maintained and sponsored by Nerd Ofertas (nerdofertas.com)" src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/sponsor-strip-light.svg" width="100%">
+    </picture>
+  </a>
+</p>
+
+Maintained and sponsored by [Nerd Ofertas](https://nerdofertas.com/).
+<!-- blood-libs:sponsor:end -->
 
 ## Credits & License
 
